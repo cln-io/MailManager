@@ -175,7 +175,8 @@ describe('MailService connections', () => {
       expect(res.capabilities).toContain('MOVE');
       expect(res.ms).toBeGreaterThanOrEqual(0);
       expect(r.fake.stats('soc')).toMatchObject({ opens: 1, live: 0 });
-      expect(r.mail.connectionStates().soc).toBeUndefined();
+      // no pooled connection was opened (the test's own connection is closed); only the health note is kept
+      expect(r.mail.connectionStates().soc).toMatchObject({ connected: false, last_used_at: null, consecutive_failures: 0 });
     });
 
     it('reports the failing stage and code, never throwing for a mailbox failure', async () => {

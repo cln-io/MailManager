@@ -23,6 +23,7 @@ import { MailError, type Deps } from '../types.js';
 import { accountTest, diagnoseReport, logs, parseLogsQuery, whoami } from './handlers.js';
 import { installLogRing } from './ring.js';
 import { registerHistoryRoutes } from './history-routes.js';
+import { buildState, scopeState } from './state.js';
 import { backupDb, checkpointDb, parseDbName, storageReport, vacuumDb } from '../storage/ops.js';
 import { log } from '../log.js';
 
@@ -59,6 +60,12 @@ export function registerDiagnoseRoutes(router: Router, deps: Deps): void {
     const id = String(req.params.id ?? '');
     res.json(await accountTest(deps, principalOf(res), id));
   }));
+
+  router.get('/diagnose/state', requireRole('admin'), (_req: Request, res: Response) => {
+    const p = principalOf(res);
+    const full = buildState(deps);
+    res.json(p.accounts === null ? full : scopeState(full, p.accounts));
+  });
 
   router.get('/diagnose/storage', requireRole('admin'), requireUnrestricted, (req: Request, res: Response) => {
     try {

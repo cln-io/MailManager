@@ -29,7 +29,7 @@ import { withRun } from '../diagnose/context.js';
 import { log } from '../log.js';
 import {
   isMailError, RULES_PRINCIPAL_SUB, type AccountStore, type CallOptions, type Config, type ErrorCode, type MailService,
-  type MessageSummary, type Principal, type Rule, type RuleAction, type RuleEngine, type RuleRunOutcome, type RuleStore,
+  type MessageSummary, type Principal, type Rule, type RuleAction, type RuleEngine, type RuleRunOutcome, type RuleStore, type PollerDetail,
 } from '../types.js';
 import { evaluateRule, headersNeeded } from './matcher.js';
 import { headerNameOf, MAX_HEADER_FIELDS_PER_FOLDER } from './schema.js';
@@ -95,6 +95,17 @@ export function createRuleEngine(deps: RuleEngineDeps): RuleEngine {
   let timer: NodeJS.Timeout | null = null;
   let started = false;
   let stopping: Promise<void> | null = null;
+
+  /** Per account → folder: what the last poll saw (GET /diagnose/state; folder names never leave in clear). */
+  const progress = new Map<string, Map<string, { uidvalidity: number | null; uidnext: number | null; last_poll_at: string | null; last_code: ErrorCode | null }>>();
+  let lastTickAt: string | null = null;
+  function progressOf(accountId: string, folder: string): { uidvalidity: number | null; uidnext: number | null; last_poll_at: string | null; last_code: ErrorCode | null } {
+    let m = progress.get(accountId);
+    if (!m) { m = new Map(); progress.set(accountId, m); }
+    let p = m.get(folder);
+    if (!p) { p = { uidvalidity: null, uidnext: null, last_poll_at: null, last_code: null }; m.set(folder, p); }
+    return p;
+  }
 
   function stateOf(accountId: string): AccountState {
     let s = states.get(accountId);
@@ -232,6 +243,9 @@ export function createRuleEngine(deps: RuleEngineDeps): RuleEngine {
   async function pollFolder(accountId: string, folder: string, allRules: Rule[]): Promise<{ matches: number; code: ErrorCode | null }> {
     const { run: folderRules, headers } = planFolder(accountId, folder, allRules);
     const status = await mail.folderStatus(RULES_PRINCIPAL, accountId, folder, CALL);
+    const prog = progressOf(accountId, folder);
+    prog.uidvalidity = status.uidvalidity;
+    prog.uidnext = status.uidnext;
     const startAt = Math.max(0, status.uidnext - 1);
     const cursor = rules.getCursor(accountId, folder);
     if (!cursor) {
@@ -297,9 +311,11 @@ export function createRuleEngine(deps: RuleEngineDeps): RuleEngine {
       try {
         const res = await pollFolder(accountId, folder, list);
         matches += res.matches;
+        Object.assign(progressOf(accountId, folder), { last_poll_at: new Date(now()).toISOString(), last_code: res.code });
         if (res.code) { lastCode = res.code; break; }
       } catch (e) {
         lastCode = codeOf(e);
+        Object.assign(progressOf(accountId, folder), { last_poll_at: new Date(now()).toISOString(), last_code: lastCode });
         if (!isMailError(e)) log.rules.error('rule poll failed unexpectedly', { account: accountId, code: lastCode });
         else log.rules.warn('rule poll failed', { account: accountId, code: lastCode });
         if (isRetryable(e)) break; // the mailbox is unreachable: other folders will fail the same way
@@ -340,6 +356,7 @@ export function createRuleEngine(deps: RuleEngineDeps): RuleEngine {
   function tick(): void {
     if (!started || stopping) return;
     const t = now();
+    lastTickAt = new Date(t).toISOString();
     for (const { id, intervalMs } of eligibleAccounts()) {
       const st = stateOf(id);
       if (running.has(id) || t < st.nextDueAt) continue;
@@ -385,6 +402,20 @@ export function createRuleEngine(deps: RuleEngineDeps): RuleEngine {
       const out: Record<string, { last_poll_at: string | null; last_code: ErrorCode | null }> = {};
       for (const [id, s] of states) out[id] = { last_poll_at: s.last_poll_at, last_code: s.last_code };
       return { running: started && !stopping, accounts: out };
+    },
+    detail() {
+      const accountsOut: PollerDetail['accounts'] = {};
+      for (const id of new Set([...states.keys(), ...progress.keys()])) {
+        const st = states.get(id);
+        const folders: PollerDetail['accounts'][string]['folders'] = {};
+        for (const [folder, p] of progress.get(id) ?? []) {
+          let cursorUid: number | null;
+          try { cursorUid = rules.getCursor(id, folder)?.last_uid ?? null; } catch { cursorUid = null; }
+          folders[folder] = { ...p, cursor_uid: cursorUid };
+        }
+        accountsOut[id] = { next_due_at: st && st.nextDueAt ? new Date(st.nextDueAt).toISOString() : null, in_flight: running.has(id), folders };
+      }
+      return { tick_ms: tickMs, last_tick_at: lastTickAt, accounts: accountsOut };
     },
   };
 }

@@ -135,6 +135,15 @@ describe('REST: a restricted key against another account', () => {
     expect(h.deps.webhooks!.store.delivery(did)).toMatchObject({ status: 'failed' });
   });
 
+  it('diagnose/state: a restricted admin sees only its accounts and no instance-level section', async () => {
+    const r = await request(h.url).get('/api/v1/diagnose/state').set('Host', HOST).set('Authorization', `Bearer ${h.apiKey('scopedAdmin')}`);
+    expect(r.status).toBe(200);
+    expect(r.body).toMatchObject({ scoped: true, process: null, rules: null, watcher: null, sender: null, diagnostics: null });
+    expect(r.body.accounts.map((a: { id: string }) => a.id)).toEqual(['soc']);
+    expect(r.text).not.toContain('"hr"');
+    expect(r.text).not.toContain(HR_NAME);
+  });
+
   it('lists, status and audit show only the allowed accounts', async () => {
     for (const key of BOTH) {
       const list = await request(h.url).get('/api/v1/accounts').set('Host', HOST).set('Authorization', `Bearer ${h.apiKey(key)}`);

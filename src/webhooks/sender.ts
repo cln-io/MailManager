@@ -302,12 +302,14 @@ export function createWebhookSender(deps: WebhookSenderDeps): WebhookSender & { 
     return attempts;
   }
 
+  let lastPassAt: string | null = null;
+  let lastPassAttempts: number | null = null;
   function runOnce(): Promise<number> {
     if (current) return current;
     current = withRun('webhook_send', () => runOnceInner()).catch(e => {
       log.webhooks.error('webhook sender pass failed', { error: e instanceof Error ? e.name : 'error' });
       return 0;
-    }).finally(() => { current = null; });
+    }).then(n => { lastPassAt = new Date().toISOString(); lastPassAttempts = n; return n; }).finally(() => { current = null; });
     return current;
   }
 
@@ -334,6 +336,10 @@ export function createWebhookSender(deps: WebhookSenderDeps): WebhookSender & { 
     },
 
     runOnce,
+
+    detail() {
+      return { running: started && !stopping, tick_ms: tickMs, last_pass_at: lastPassAt, last_pass_attempts: lastPassAttempts, in_pass: current !== null };
+    },
 
     start() {
       if (started) return;

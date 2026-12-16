@@ -18,7 +18,7 @@
 import {
   MailError, ROLE_RANK, isMailError,
   type Account, type AccountStore, type AccountTestResult, type AuditLog, type BinaryResult, type CallOptions,
-  type Config, type ErrorCode, type MailBackend, type MailBackendFactory, type MailService,
+  type Config, type ConnectionState, type ErrorCode, type MailBackend, type MailBackendFactory, type MailService,
   type MessageDetail, type MessagePage, type PgpInfo, type MessageQuery, type MessageRef, type MessageSummary, type Principal,
   type Role, type WriteResult, type BackendSummary,
 } from '../types.js';
@@ -127,8 +127,19 @@ export function createMailService(deps: MailServiceDeps): MailService {
 
   // ------------------------------------------------------------------ account state notes
 
+  /** In-memory failure streak per account (GET /diagnose/state). */
+  const health = new Map<string, { failures: number; code: ErrorCode | null; errorAt: string | null; okAt: string | null }>();
+  function healthOf(id: string): { failures: number; code: ErrorCode | null; errorAt: string | null; okAt: string | null } {
+    let h = health.get(id);
+    if (!h) { h = { failures: 0, code: null, errorAt: null, okAt: null }; health.set(id, h); }
+    return h;
+  }
+
   function noteOk(id: string): void {
     const now = Date.now();
+    const hh = healthOf(id);
+    hh.failures = 0;
+    hh.okAt = new Date(now).toISOString();
     const last = lastOkNote.get(id);
     if (last !== undefined && now - last < NOTE_OK_INTERVAL_MS) return;
     lastOkNote.set(id, now);
@@ -137,6 +148,10 @@ export function createMailService(deps: MailServiceDeps): MailService {
 
   function noteError(id: string, code: ErrorCode): void {
     if (!ACCOUNT_STATE_CODES.has(code)) return;
+    const hh = healthOf(id);
+    hh.failures++;
+    hh.code = code;
+    hh.errorAt = new Date().toISOString();
     lastOkNote.delete(id);
     try { accounts.noteError(id, code); } catch (e) { log.mail.warn('could not record account error', { account: id, code: causeCode(e) }); }
   }
@@ -615,9 +630,14 @@ export function createMailService(deps: MailServiceDeps): MailService {
     },
 
     connectionStates() {
-      const out: Record<string, { connected: boolean; last_used_at: string | null }> = {};
-      for (const [id, s] of slots) {
-        out[id] = { connected: s.connected(), last_used_at: s.lastUsedAt === null ? null : new Date(s.lastUsedAt).toISOString() };
+      const out: Record<string, ConnectionState> = {};
+      for (const id of new Set([...slots.keys(), ...health.keys()])) {
+        const s = slots.get(id);
+        const hh = health.get(id);
+        out[id] = {
+          connected: s ? s.connected() : false, last_used_at: s && s.lastUsedAt !== null ? new Date(s.lastUsedAt).toISOString() : null,
+          consecutive_failures: hh?.failures ?? 0, last_error_code: hh?.code ?? null, last_error_at: hh?.errorAt ?? null, last_ok_at: hh?.okAt ?? null,
+        };
       }
       return out;
     },

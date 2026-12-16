@@ -21,7 +21,7 @@ import { withRun } from '../diagnose/context.js';
 import { log } from '../log.js';
 import {
   isMailError, type AccountStore, type CallOptions, type Config, type ErrorCode, type MailService, type Webhook,
-  type WebhookStore, type WebhookWatcher,
+  type WebhookStore, type WebhookWatcher, type PollerDetail,
 } from '../types.js';
 import { WEBHOOKS_PRINCIPAL } from './sender.js';
 
@@ -53,6 +53,17 @@ export function createWebhookWatcher(deps: WebhookWatcherDeps): WebhookWatcher {
   let started = false;
   let stopping: Promise<void> | null = null;
 
+  /** Per account → folder: what the last poll saw (GET /diagnose/state; folder names never leave in clear). */
+  const progress = new Map<string, Map<string, { uidvalidity: number | null; uidnext: number | null; last_poll_at: string | null; last_code: ErrorCode | null }>>();
+  let lastTickAt: string | null = null;
+  function progressOf(accountId: string, folder: string): { uidvalidity: number | null; uidnext: number | null; last_poll_at: string | null; last_code: ErrorCode | null } {
+    let m = progress.get(accountId);
+    if (!m) { m = new Map(); progress.set(accountId, m); }
+    let p = m.get(folder);
+    if (!p) { p = { uidvalidity: null, uidnext: null, last_poll_at: null, last_code: null }; m.set(folder, p); }
+    return p;
+  }
+
   function stateOf(id: string): AccountState {
     let s = states.get(id);
     if (!s) { s = { last_poll_at: null, last_code: null, nextDueAt: 0 }; states.set(id, s); }
@@ -61,6 +72,9 @@ export function createWebhookWatcher(deps: WebhookWatcherDeps): WebhookWatcher {
 
   async function pollFolder(accountId: string, folder: string, hooks: Webhook[]): Promise<number> {
     const status = await mail.folderStatus(WEBHOOKS_PRINCIPAL, accountId, folder, CALL);
+    const prog = progressOf(accountId, folder);
+    prog.uidvalidity = status.uidvalidity;
+    prog.uidnext = status.uidnext;
     const startAt = Math.max(0, status.uidnext - 1);
     const cursor = store.getCursor(accountId, folder);
     if (!cursor) {
@@ -105,8 +119,10 @@ export function createWebhookWatcher(deps: WebhookWatcherDeps): WebhookWatcher {
       if (stopping) break;
       try {
         inserted += await pollFolder(accountId, folder, list);
+        Object.assign(progressOf(accountId, folder), { last_poll_at: new Date(now()).toISOString(), last_code: null });
       } catch (e) {
         lastCode = codeOf(e);
+        Object.assign(progressOf(accountId, folder), { last_poll_at: new Date(now()).toISOString(), last_code: lastCode });
         if (!isMailError(e)) log.webhooks.error('webhook poll failed unexpectedly', { account: accountId, code: lastCode });
         else log.webhooks.warn('webhook poll failed', { account: accountId, code: lastCode, webhooks: list.map(w => w.id) });
         if (isMailError(e) && e.retryable) break;
@@ -132,6 +148,7 @@ export function createWebhookWatcher(deps: WebhookWatcherDeps): WebhookWatcher {
   function tick(): void {
     if (!started || stopping) return;
     const t = now();
+    lastTickAt = new Date(t).toISOString();
     let ids: string[] = [];
     try { ids = store.accountsWithEnabledWebhooks(); } catch (e) {
       log.webhooks.error('webhook watcher could not read webhooks', { code: codeOf(e) });
@@ -182,6 +199,20 @@ export function createWebhookWatcher(deps: WebhookWatcherDeps): WebhookWatcher {
       const out: Record<string, { last_poll_at: string | null; last_code: ErrorCode | null }> = {};
       for (const [id, s] of states) out[id] = { last_poll_at: s.last_poll_at, last_code: s.last_code };
       return { running: started && !stopping, accounts: out };
+    },
+    detail() {
+      const accountsOut: PollerDetail['accounts'] = {};
+      for (const id of new Set([...states.keys(), ...progress.keys()])) {
+        const st = states.get(id);
+        const folders: PollerDetail['accounts'][string]['folders'] = {};
+        for (const [folder, p] of progress.get(id) ?? []) {
+          let cursorUid: number | null;
+          try { cursorUid = store.getCursor(id, folder)?.last_uid ?? null; } catch { cursorUid = null; }
+          folders[folder] = { ...p, cursor_uid: cursorUid };
+        }
+        accountsOut[id] = { next_due_at: st && st.nextDueAt ? new Date(st.nextDueAt).toISOString() : null, in_flight: running.has(id), folders };
+      }
+      return { tick_ms: tickMs, last_tick_at: lastTickAt, accounts: accountsOut };
     },
   };
 }

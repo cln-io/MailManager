@@ -337,6 +337,38 @@ export const COMMANDS: Command[] = [
   },
 
   {
+    name: 'diagnose state', args: [], summary: 'what the server is doing now: connections, folder progress, rules, webhooks, process (admin)',
+    example: 'mailmanager diagnose state',
+    async run(ctx) {
+      const r = await ctx.client.request('GET', '/diagnose/state');
+      out(ctx, r.json, () => {
+        const d = r.json as Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any -- rendering a known reply
+        const accts = field<Array<Record<string, any>>>(d, 'accounts', 'array'); // eslint-disable-line @typescript-eslint/no-explicit-any
+        ctx.print(clean(d.summary));
+        if (d.next_step) ctx.print(`next step: ${clean(d.next_step)}`);
+        if (d.scoped) ctx.print('(limited to your accounts: instance-level sections are not shown)');
+        for (const k of ['process', 'rules', 'watcher', 'sender', 'diagnostics']) {
+          const sec = d[k];
+          if (!sec) continue;
+          ctx.print();
+          ctx.print(`${k}: ${clean(sec.summary)}`);
+          if (sec.next_step) ctx.print(`  next step: ${clean(sec.next_step)}`);
+        }
+        ctx.print();
+        ctx.printLines(table(['ACCOUNT', 'STATE', 'FAILS', 'LAST_ERROR', 'LAST_OK', 'SUMMARY'],
+          accts.map(a => [a.id, a.connection?.state, a.connection?.consecutive_failures, a.connection?.last_error_code ?? '-', a.connection?.last_ok_at ?? '-', a.summary]), { width: ctx.width, color: ctx.color, flex: 5 }));
+        const rows: unknown[][] = [];
+        for (const a of accts) for (const [who, x] of [['rules', a.rules], ['webhooks', a.webhooks]] as const) {
+          for (const f of x?.folders ?? []) rows.push([a.id, who, f.folder, f.cursor_uid ?? '-', f.uidnext ?? '-', f.lag ?? '-', f.last_poll_at ?? '-', f.last_code ?? '-']);
+        }
+        if (rows.length) {
+          ctx.print();
+          ctx.printLines(table(['ACCOUNT', 'BY', 'FOLDER', 'CURSOR', 'UIDNEXT', 'LAG', 'LAST_POLL', 'LAST_CODE'], rows, { width: ctx.width, color: ctx.color, flex: 2 }));
+        }
+      });
+    },
+  },
+  {
     name: 'logs history', args: [], summary: 'log lines kept in diag.db across restarts: filter by request, run, account, time, text (admin)',
     example: 'mailmanager logs history --request-id req-0123456789abcdef',
     options: {

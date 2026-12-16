@@ -634,7 +634,7 @@ export interface MailService {
   folderStatus(p: Principal, accountId: string, folder: string, o?: CallOptions): Promise<{ uidvalidity: number; uidnext: number; messages: number }>;
   listSince(p: Principal, accountId: string, folder: string, afterUid: number, limit: number, headers: string[], o?: CallOptions): Promise<Array<MessageSummary & { headers: Record<string, string[]> }>>;
   /** Connection state per account id, for the status views (never opens a connection). */
-  connectionStates(): Record<string, { connected: boolean; last_used_at: string | null }>;
+  connectionStates(): Record<string, ConnectionState>;
   /** Closes the account's connection (after an account edit / removal). */
   drop(accountId: string): Promise<void>;
   close(): Promise<void>;
@@ -733,12 +733,36 @@ export interface RuleStore {
   listRuns(accountId: string, opts: { limit: number; before_id?: number; rule_id?: number }): { runs: RuleRun[]; next_before_id: number | null };
 }
 
+/** One account's connection as MailService sees it (in memory since the process started). */
+export interface ConnectionState {
+  connected: boolean;
+  last_used_at: string | null;
+  /** Mailbox failures in a row since the last success (0 after one); absent from stubs. */
+  consecutive_failures?: number;
+  last_error_code?: ErrorCode | null;
+  last_error_at?: string | null;
+  last_ok_at?: string | null;
+}
+
+/** What a poller (rule engine, webhook watcher) knows about its work, for GET /diagnose/state. Folder names are raw: the state builder tokenizes them. */
+export interface PollerDetail {
+  tick_ms: number;
+  last_tick_at: string | null;
+  accounts: Record<string, {
+    next_due_at: string | null;
+    in_flight: boolean;
+    folders: Record<string, { uidvalidity: number | null; uidnext: number | null; cursor_uid: number | null; last_poll_at: string | null; last_code: ErrorCode | null }>;
+  }>;
+}
+
 export interface RuleEngine {
   start(): void;
   stop(): Promise<void>;
   /** One poll of one account now (tests, and POST …/rules/poll if ever added). Returns matches handled. */
   pollAccount(accountId: string): Promise<number>;
   state(): { running: boolean; accounts: Record<string, { last_poll_at: string | null; last_code: ErrorCode | null }> };
+  /** Per-folder progress and timing (GET /diagnose/state); optional for stubs. */
+  detail?(): PollerDetail;
 }
 
 // ---------------------------------------------------------------- webhooks (docs/WEBHOOKS.md)
@@ -882,6 +906,8 @@ export interface WebhookSender {
   runOnce(): Promise<number>;
   start(): void;
   stop(): Promise<void>;
+  /** Loop timing (GET /diagnose/state); optional for stubs. */
+  detail?(): { running: boolean; tick_ms: number; last_pass_at: string | null; last_pass_attempts: number | null; in_pass: boolean };
 }
 
 export interface WebhookWatcher {
@@ -890,6 +916,7 @@ export interface WebhookWatcher {
   /** One poll of one account now (tests). Returns the delivery rows inserted. */
   pollAccount(accountId: string): Promise<number>;
   state(): { running: boolean; accounts: Record<string, { last_poll_at: string | null; last_code: ErrorCode | null }> };
+  detail?(): PollerDetail;
 }
 
 export interface WebhookRuntime {

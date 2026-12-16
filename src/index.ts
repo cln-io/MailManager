@@ -13,6 +13,9 @@ import { closeDatabases } from './db.js';
 import { openStorage, pruneAll } from './storage/boot.js';
 import { buildInfo } from './build-info.js';
 import { createDiagRuntime, logBootLine } from './diagnose/runtime.js';
+import { useInstallKey } from './diagnose/redact.js';
+import { installKey } from './diagnose/tokens.js';
+import { startLoopMonitor } from './diagnose/state.js';
 import { createAccountStore } from './store/accounts.js';
 import { createAuditLog } from './store/audit.js';
 import { createRuleStore } from './rules/store.js';
@@ -35,6 +38,9 @@ if (config.ui.enabled && config.uiErrors.length) log.app.error('UI configuration
 // the four files (src/db.ts); a legacy single file is split first (src/storage/split.ts, docs/UPGRADING.md)
 const { dbs } = openStorage(config);
 const db = dbs.config;
+// paste-safe tokens keyed per installation (src/diagnose/tokens.ts): the same host / folder token in every answer
+useInstallKey(installKey(db));
+startLoopMonitor();
 // every log table: age bound + row caps (docs/SCOPE.md §9); the stores also cap their own table every 500 inserts
 const prune = (): void => {
   pruneAll(dbs, config);

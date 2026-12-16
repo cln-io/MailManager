@@ -249,6 +249,14 @@ describe('every CLI command against the real app', () => {
     expect(a.json.entries.every((e: { action: string }) => e.action === 'message.move')).toBe(true);
   });
 
+  it('diagnose state', async () => {
+    await both(['diagnose', 'state'], 'process:');
+    const j = await cli(['diagnose', 'state', '--json']);
+    expect(j.json.accounts.map((a: { id: string }) => a.id).sort()).toEqual(['hr', 'soc']);
+    const scoped = await cli(['diagnose', 'state'], { key: 'scopedAdmin' });
+    expect(scoped.out).toContain('limited to your accounts');
+  });
+
   it('logs history, errors list / show / ack / resolve / export', async () => {
     const missing = await cli(['accounts', 'get', 'nope', '--json']);
     expect(missing.code).not.toBe(0);

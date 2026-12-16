@@ -1,18 +1,28 @@
 /**
  * Paste-safe identifiers for the diagnose report (docs/DIAGNOSE.md).
  *
- * A host appears only as `host-<8 hex>`: the first 8 hex of an HMAC-SHA256 of the lower-cased host, keyed with a
- * random key drawn when the process starts. Inside one process (one report, or two reports of the same run) the same
- * host gives the same token, so "do these two accounts point at the same server?" can be answered; the token is not a
- * plain hash, so it cannot be looked up against a list of candidate host names, and it changes on every restart.
+ * A host appears only as `host-<8 hex>`, the keyed token of src/diagnose/tokens.ts: with the per-install key once
+ * useInstallKey() was called at startup (the same token in every report, state and bundle of this installation),
+ * else with a key drawn when the process starts. The token is not a plain hash, so it cannot be looked up against a
+ * list of candidate host names.
  */
+import { createTokenizer, type InstallKey, type Tokenizer } from './tokens.js';
 import crypto from 'node:crypto';
 
-const KEY = crypto.randomBytes(32);
+let shared: Tokenizer = createTokenizer({ key: crypto.randomBytes(32), stable: false });
+
+/** Startup: key every token of this process with the install key (config.db settings). */
+export function useInstallKey(k: InstallKey): void {
+  shared = createTokenizer(k);
+}
+
+/** The process tokenizer (state, report); a bundle makes its own to collect its legend. */
+export function processTokenizer(): Tokenizer {
+  return shared;
+}
 
 export function hostToken(host: string): string {
-  const h = crypto.createHmac('sha256', KEY).update(String(host ?? '').trim().toLowerCase()).digest('hex');
-  return `host-${h.slice(0, 8)}`;
+  return shared.token('host', host);
 }
 
 /** Variable names mentioned in a free-text problem line (config errors may quote values; only names are kept). */
