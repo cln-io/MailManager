@@ -7,7 +7,7 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import request from 'supertest';
-import { DB_NAMES, dbsOf } from '../../src/db.js';
+import { DB_NAMES, DB_SCHEMAS, dbsOf, type DbName } from '../../src/db.js';
 import { HOST, startHarness, type ApiKeyKind, type Harness } from '../helpers/app.js';
 
 const dir = mkdtempSync(join(tmpdir(), 'mm-storage-'));
@@ -25,7 +25,7 @@ describe('storage report', () => {
     expect(r.status).toBe(200);
     expect(r.body.files.map((f: { name: string; file: string }) => [f.name, f.file])).toEqual(DB_NAMES.map(n => [n, `${n}.db`]));
     for (const f of r.body.files) {
-      expect(f).toMatchObject({ schema_version: 1, schema_current: 1, quick_check: 'ok' });
+      expect(f).toMatchObject({ schema_version: DB_SCHEMAS[f.name as DbName].version, schema_current: DB_SCHEMAS[f.name as DbName].version, quick_check: 'ok' });
       expect(f.file_bytes).toBeGreaterThan(0);
       expect(typeof f.page_count).toBe('number');
     }

@@ -107,7 +107,7 @@ export function makeDeps(o: FakeOpts = {}): Deps {
     get: id => accounts.find(a => a.id === id) ?? null,
     create: () => { throw new Error('not used'); },
     update: () => { throw new Error('not used'); },
-    remove: () => false,
+    remove: () => false, sweepTombstones: () => ({ cleaned: 0, pending: 0 }),
     noteOk: () => {},
     noteError: () => {},
   };

@@ -60,7 +60,7 @@ const accounts: AccountStore = {
   get: id => (id === account.id ? account : null),
   create: () => { throw new Error('read-only'); },
   update: () => { throw new Error('read-only'); },
-  remove: () => false,
+  remove: () => false, sweepTombstones: () => ({ cleaned: 0, pending: 0 }),
   noteOk: () => undefined,
   noteError: () => undefined,
 };

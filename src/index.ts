@@ -35,10 +35,17 @@ if (config.ui.enabled && config.uiErrors.length) log.app.error('UI configuration
 const { dbs } = openStorage(config);
 const db = dbs.config;
 // every log table: age bound + row caps (docs/SCOPE.md §9); the stores also cap their own table every 500 inserts
-const prune = (): void => { pruneAll(dbs, config); };
-prune();
+const prune = (): void => {
+  pruneAll(dbs, config);
+  // rows of deleted accounts in history.db / diag.db not removed yet (src/store/accounts.ts tombstones)
+  try {
+    const t = accounts.sweepTombstones();
+    if (t.cleaned || t.pending) log.db.info('deleted accounts: leftover rows swept', t);
+  } catch (e) { log.db.error('deleted-account sweep failed', { error: e instanceof Error ? e.name : 'error' }); }
+};
 
-const accounts = createAccountStore(db, undefined, { history: dbs.history });
+const accounts = createAccountStore(db, undefined, { history: dbs.history, diag: dbs.diag });
+prune();
 const audit = createAuditLog(dbs.audit, Date.now, { maxRows: config.auditMaxRows, minKeepHours: config.auditMinKeepHours, hardMaxRows: config.auditHardMaxRows });
 const rules = createRuleStore(db, { maxRuns: config.ruleRunsMaxRows, history: dbs.history });
 const mail = createMailService({ config, accounts, audit, factory: imapBackendFactory });

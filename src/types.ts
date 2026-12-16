@@ -340,7 +340,12 @@ export const ACCOUNT_ID_RE = /^[a-z0-9][a-z0-9-]{1,39}$/;
 export interface AccountStore {
   list(): Account[];
   get(id: string): Account | null;
-  /** Throws MailError('conflict') on a duplicate id. */
+  /**
+   * Rows of deleted accounts still to be removed from history.db / diag.db (tombstones): retried, at start and
+   * daily (src/index.ts). Returns how many were finished and how many are still pending.
+   */
+  sweepTombstones(): { cleaned: number; pending: number };
+  /** Throws MailError('conflict') on a duplicate id (also, retryable, while a deleted account of that id is being cleaned up). */
   create(input: AccountCreate): Account;
   /** Throws MailError('account_not_found'). */
   update(id: string, patch: AccountPatch): Account;

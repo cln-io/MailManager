@@ -33,8 +33,9 @@ behaviour itself is specified in docs/SCOPE.md. Reports and fixes are welcome (C
 - No automatic downgrade from the four-file layout to the single file of earlier releases: the old file is kept
   after the split, and going back means using it and losing later changes (docs/UPGRADING.md "Storage").
 - A rule-run row is written after the progress marker it reports, in another file: a crash between the two loses
-  that one view row (never re-applies an action). Rule runs of a deleted account are removed right after the
-  account; a crash between the two leaves them until they age out.
+  that one view row (never re-applies an action).
+- An account's rows in history.db / diag.db are removed right after the account; if that fails, its id cannot be
+  re-created until the retry succeeds (409, retryable; docs/SCOPE.md §9 "Deletes across files").
 - The split was measured on local disks only (0.1-0.55 s); network file systems are not tested and SQLite's WAL mode
   does not support them in any case.
 

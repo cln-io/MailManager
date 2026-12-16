@@ -132,6 +132,7 @@ database of an earlier release: name, bytes, when it was split), `last_prune` (t
 | `storage_free_pages` | info | more than 32 MiB and half the file are free pages: `POST …/storage/<db>/vacuum` |
 | `storage_over_cap` | warn | a pruned table is over 110 % of its cap: the prune is not keeping up or failing (channel `db`) |
 | `storage_backups_full` | info | five backups of that file are in the data directory: new ones are refused until old ones go |
+| `storage_account_cleanup_pending` | warn | deleted accounts still have rows in history.db / diag.db; their ids cannot be created again until the retry succeeds (channel `db` names the failing file) |
 | `storage_legacy_kept` | info | legacy database kept — delete when satisfied (docs/UPGRADING.md) |
 | `storage_split_failed` | error | the one-time split of the legacy database failed; the code says why (docs/UPGRADING.md) |
 

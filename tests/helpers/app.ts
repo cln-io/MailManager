@@ -156,7 +156,7 @@ export async function startHarness(opts: HarnessOptions = {}): Promise<Harness> 
   // the production layout: four separate files (in memory unless a data directory is given)
   const dbs = opts.dataDir ? openDatabases(config.dbPaths) : memoryDatabases();
   const db = dbs.config;
-  const accounts = createAccountStore(db, undefined, { history: dbs.history });
+  const accounts = createAccountStore(db, undefined, { history: dbs.history, diag: dbs.diag });
   try {
     for (const a of opts.accounts ?? SEED_ACCOUNTS) accounts.create(a);
   } catch (e) {

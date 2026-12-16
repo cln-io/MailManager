@@ -154,6 +154,10 @@ export function storageReport(deps: Deps, opts: { quickCheck?: boolean } = {}): 
       findings.push({ level: 'info', code: 'storage_backups_full', db: f.name, message: `${f.backups.length} backups of ${f.name}.db are in the data directory; a new one is refused.`, next_step: 'Move or delete old backup files from the data volume.' });
     }
   }
+  const tomb = files.find(f => f.name === 'config')?.tables.account_tombstones?.rows ?? 0;
+  if (tomb && tomb > 0) {
+    findings.push({ level: 'warn', code: 'storage_account_cleanup_pending', db: 'config', message: `${tomb} deleted account(s) still have rows in history.db or diag.db; their ids cannot be created again until these are removed.`, next_step: 'The cleanup is retried when the id is created again and by the daily sweep; read the channel db warn lines for the failing file (disk full, permissions).' });
+  }
   if (status?.legacy && status.legacy.bytes !== null) {
     findings.push({ level: 'info', code: 'storage_legacy_kept', message: `legacy database kept as ${status.legacy.kept_as} (${status.legacy.bytes} bytes) — delete when satisfied.`, next_step: 'Delete it from the data volume once the upgrade is confirmed; until then it is the way back (docs/UPGRADING.md).' });
   }

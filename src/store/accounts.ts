@@ -5,6 +5,7 @@
  * The store validates what it is given (id shape, ports, enums) and throws MailError('invalid_argument') with
  * fixed text; the REST layer validates first with zod, so a store error here is a programming error caught.
  */
+import { ACCOUNT_ROWS_ELSEWHERE } from '../db.js';
 import { log } from '../log.js';
 import { ACCOUNT_ID_RE, ERROR_STATUS, MailError, type Account, type AccountCreate, type AccountPatch, type AccountStore, type Db, type ErrorCode, type TlsMode } from '../types.js';
 
@@ -67,19 +68,51 @@ function check(a: Omit<Account, 'created_at' | 'updated_at' | 'last_ok_at' | 'la
 }
 
 export interface AccountStoreOptions {
-  /**
-   * history.db (rule_runs), when it is another file than `db`: an account's runs are deleted there right after the
-   * config transaction that deletes the account (a view row; a crash in between leaves rows of a gone account that
-   * nothing reads as state — they age out with the prune).
-   */
+  /** history.db / diag.db, when they are other files than `db` (their per-account rows: ACCOUNT_ROWS_ELSEWHERE). */
   history?: Db;
+  diag?: Db;
 }
+
+export const TOMBSTONE_PENDING_MESSAGE = 'an account with this id was deleted and its stored rows are still being removed; try again shortly';
 
 export function createAccountStore(db: Db, now: () => Date = () => new Date(), opts: AccountStoreOptions = {}): AccountStore {
   const ts = (): string => now().toISOString();
   const hasTable = (d: Db, t: string): boolean => !!d.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = ?").get(t);
-  const runsHere = hasTable(db, 'rule_runs');
-  const history = opts.history && opts.history !== db ? opts.history : null;
+  const localElsewhere = [...ACCOUNT_ROWS_ELSEWHERE.history, ...ACCOUNT_ROWS_ELSEWHERE.diag].filter(t => hasTable(db, t));
+  // the other files holding per-account rows; an account delete leaves a tombstone until they are clean
+  const elsewhere: Array<{ name: 'history' | 'diag'; db: Db }> = [];
+  if (opts.history && opts.history !== db) elsewhere.push({ name: 'history', db: opts.history });
+  if (opts.diag && opts.diag !== db) elsewhere.push({ name: 'diag', db: opts.diag });
+  const tombstones = hasTable(db, 'account_tombstones');
+
+  /** Removes the account's rows from each pending file; clears the tombstone when all are done. True = clean. */
+  const cleanup = (id: string): boolean => {
+    if (!tombstones) return true;
+    const row = db.prepare('SELECT pending FROM account_tombstones WHERE account_id = ?').get(id) as { pending: string } | undefined;
+    if (!row) return true;
+    let pending: string[];
+    try { pending = (JSON.parse(row.pending) as unknown[]).map(String); } catch { pending = ['history', 'diag']; }
+    const left: string[] = [];
+    for (const name of pending) {
+      const target = elsewhere.find(f => f.name === name)?.db;
+      if (!target) continue; // no separate file of that name here: its tables are in `db`, cleared with the delete
+      try {
+        target.exec('BEGIN');
+        try {
+          for (const t of ACCOUNT_ROWS_ELSEWHERE[name as 'history' | 'diag']) {
+            if (hasTable(target, t)) target.prepare(`DELETE FROM ${t} WHERE account_id = ?`).run(id);
+          }
+          target.exec('COMMIT');
+        } catch (e) { target.exec('ROLLBACK'); throw e; }
+      } catch (e) {
+        left.push(name);
+        log.db.warn('rows of a deleted account could not be removed yet; retried before the id is used again and by the daily sweep', { account: id, db: name, error: e instanceof Error ? e.name : 'error' });
+      }
+    }
+    if (left.length) db.prepare('UPDATE account_tombstones SET pending = ? WHERE account_id = ?').run(JSON.stringify(left), id);
+    else db.prepare('DELETE FROM account_tombstones WHERE account_id = ?').run(id);
+    return left.length === 0;
+  };
   const getStmt = db.prepare('SELECT * FROM accounts WHERE id = ?');
   const get = (id: string): Account | null => {
     const r = getStmt.get(id) as Row | undefined;
@@ -108,6 +141,8 @@ export function createAccountStore(db: Db, now: () => Date = () => new Date(), o
         poll_interval_sec: input.poll_interval_sec ?? DEFAULT_POLL_INTERVAL_SEC,
       };
       check(a);
+      // a deleted account of the same id whose rows elsewhere are not gone yet: clean first, refuse if that fails
+      if (!cleanup(a.id)) throw new MailError('conflict', TOMBSTONE_PENDING_MESSAGE, { retryable: true });
       const t = ts();
       try {
         db.prepare(`INSERT INTO accounts (id, name, host, port, tls, tls_verify, username, auth_type, enabled, allow_writes, poll_interval_sec, created_at, updated_at)
@@ -152,21 +187,34 @@ export function createAccountStore(db: Db, now: () => Date = () => new Date(), o
         db.prepare('DELETE FROM webhook_deliveries WHERE account_id = ?').run(id);
         db.prepare('DELETE FROM webhook_cursors WHERE account_id = ?').run(id);
         db.prepare('DELETE FROM webhooks WHERE account_id = ?').run(id);
-        if (runsHere) db.prepare('DELETE FROM rule_runs WHERE account_id = ?').run(id);
+        // per-account tables of the other files that live in THIS connection (one connection holding every table)
+        for (const t of [...ACCOUNT_ROWS_ELSEWHERE.history, ...ACCOUNT_ROWS_ELSEWHERE.diag]) {
+          if (localElsewhere.includes(t)) db.prepare(`DELETE FROM ${t} WHERE account_id = ?`).run(id);
+        }
         db.prepare('DELETE FROM rule_cursors WHERE account_id = ?').run(id);
         db.prepare('DELETE FROM rules WHERE account_id = ?').run(id);
         const n = Number(db.prepare('DELETE FROM accounts WHERE id = ?').run(id).changes);
-        db.exec('COMMIT');
-        if (history) {
-          try { history.prepare('DELETE FROM rule_runs WHERE account_id = ?').run(id); } catch (e) {
-            log.db.warn('rule runs of a deleted account could not be removed from history.db; they age out with the prune', { account: id, error: e instanceof Error ? e.name : 'error' });
-          }
+        // the durable marker, in THIS transaction: the rows in the other files go after it (cleanup), and until they
+        // are gone the id cannot be created again
+        if (n > 0 && tombstones && elsewhere.length) {
+          db.prepare('INSERT INTO account_tombstones (account_id, deleted_at, pending) VALUES (?, ?, ?) ON CONFLICT (account_id) DO UPDATE SET deleted_at = excluded.deleted_at, pending = excluded.pending')
+            .run(id, ts(), JSON.stringify(elsewhere.map(f => f.name)));
         }
+        db.exec('COMMIT');
+        if (n > 0) cleanup(id);
         return n > 0;
       } catch (e) {
         db.exec('ROLLBACK');
         throw e;
       }
+    },
+
+    sweepTombstones(): { cleaned: number; pending: number } {
+      if (!tombstones) return { cleaned: 0, pending: 0 };
+      const ids = (db.prepare('SELECT account_id FROM account_tombstones ORDER BY deleted_at LIMIT 1000').all() as Array<{ account_id: string }>).map(r => r.account_id);
+      let cleaned = 0;
+      for (const id of ids) if (cleanup(id)) cleaned++;
+      return { cleaned, pending: ids.length - cleaned };
     },
 
     noteOk(id: string): void {

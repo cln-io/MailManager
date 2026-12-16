@@ -68,7 +68,7 @@ describe('legacy steps run on the copy during the split', () => {
     const { root, paths } = fresh();
     const file = join(root, 'mailmanager.db');
     const v1 = legacyAt(file, 1);
-    v1.prepare(`INSERT INTO accounts (id, name, host, port, tls, username, created_at, updated_at) VALUES ('soc', 's', 'imap.example.test', 993, 'implicit', 'u', 't', 't')`).run();
+    v1.prepare(`INSERT INTO accounts (id, name, host, port, tls, username, created_at, updated_at) VALUES ('soc', 's', 'imap.example.test', 993, 'implicit', 'u', '2026-11-01T00:00:00.000Z', '2026-11-01T00:00:00.000Z')`).run();
     v1.prepare(`INSERT INTO rule_runs (at, rule_id, account_id, folder, uid, message_id, subject, outcome, actions, code) VALUES ('2026-12-01T00:00:00.000Z', 1, 'soc', 'INBOX', 7, NULL, 's', 'applied', '[]', NULL)`).run();
     v1.close();
     const before = readFileSync(file);

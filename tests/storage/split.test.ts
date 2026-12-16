@@ -8,7 +8,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { DB_NAMES, closeDatabases, schemaVersionOf, type Databases } from '../../src/db.js';
+import { DB_NAMES, DB_SCHEMAS, closeDatabases, schemaVersionOf, type Databases } from '../../src/db.js';
 import { createAccountStore } from '../../src/store/accounts.js';
 import { createRuleStore } from '../../src/rules/store.js';
 import { listAudit } from '../../src/store/audit.js';
@@ -50,7 +50,7 @@ describe('fresh install', () => {
     const c = newCase();
     const first = prepareStorage(c.legacy, c.paths, opts());
     expect(first.status).toMatchObject({ state: 'fresh', legacy: null, error: null });
-    for (const name of DB_NAMES) expect(schemaVersionOf(first.dbs![name], name)).toBe(1);
+    for (const name of DB_NAMES) expect(schemaVersionOf(first.dbs![name], name)).toBe(DB_SCHEMAS[name].version);
     closeDatabases(first.dbs!);
     for (const p of Object.values(c.paths)) expect(existsSync(p)).toBe(true);
     const second = prepareStorage(c.legacy, c.paths, opts());
@@ -230,7 +230,7 @@ describe('the files while stopped', () => {
     const { dbs, status } = prepareStorage(c.legacy, c.paths, opts());
     expect(status.state).toBe('current');
     expect(count(dbs!.audit, 'audit')).toBe(0);
-    expect(schemaVersionOf(dbs!.diag, 'diag')).toBe(1);
+    expect(schemaVersionOf(dbs!.diag, 'diag')).toBe(DB_SCHEMAS.diag.version);
     expect(count(dbs!.config, 'accounts')).toBe(fill.rows.accounts);
     expect(count(dbs!.history, 'rule_runs')).toBe(fill.rows.rule_runs);
     closeDatabases(dbs!);
@@ -248,7 +248,7 @@ describe('boot (openStorage)', () => {
     expect(status.state).toBe('migrated');
     expect(config.errors).toEqual([]);
     const opened = capturedLogs().filter(l => l.msg === 'database opened');
-    expect(opened.map(l => [l.db, l.file, l.schema])).toEqual(DB_NAMES.map(name => [name, `${name}.db`, 1]));
+    expect(opened.map(l => [l.db, l.file, l.schema])).toEqual(DB_NAMES.map(name => [name, `${name}.db`, DB_SCHEMAS[name].version]));
     expect(capturedLogs().some(l => l.msg.startsWith('legacy database split'))).toBe(true);
     expect(JSON.stringify(capturedLogs())).not.toContain(c.dir); // basenames only
     closeDatabases(dbs);

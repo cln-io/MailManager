@@ -60,6 +60,7 @@ export class MemoryAccounts implements AccountStore {
     return next;
   }
   remove(id: string): boolean { return this.rows.delete(id); }
+  sweepTombstones(): { cleaned: number; pending: number } { return { cleaned: 0, pending: 0 }; }
   noteOk(id: string): void { this.notes.push({ id, ok: true }); }
   noteError(id: string, code: ErrorCode): void { this.notes.push({ id, ok: false, code }); }
 }

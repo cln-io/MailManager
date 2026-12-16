@@ -79,7 +79,7 @@ const LEGACY_IMPORT_DDL = `
  */
 export const DB_SCHEMAS: Readonly<Record<DbName, { readonly version: number; readonly migrations: Readonly<Record<number, string>> }>> = {
   config: {
-    version: 1,
+    version: 2,
     migrations: {
       1: `
     CREATE TABLE IF NOT EXISTS accounts (
@@ -198,6 +198,16 @@ export const DB_SCHEMAS: Readonly<Record<DbName, { readonly version: number; rea
       updated_at TEXT NOT NULL
     );
 ${LEGACY_IMPORT_DDL}
+  `,
+      // A deleted account whose rows in OTHER files (history.db, diag.db) are not yet removed: written in the same
+      // transaction as the account delete, cleared file by file (src/store/accounts.ts). While a row exists the id
+      // cannot be created again, so a remnant can never appear under a new account of the same id.
+      2: `
+    CREATE TABLE IF NOT EXISTS account_tombstones (
+      account_id TEXT PRIMARY KEY,
+      deleted_at TEXT NOT NULL,
+      pending    TEXT NOT NULL
+    );
   `,
     },
   },
@@ -372,7 +382,7 @@ ${LEGACY_IMPORT_DDL}
 
 /** The tables of each file (besides schema_versions). legacy_import appears in three files. */
 export const DB_TABLES: Readonly<Record<DbName, readonly string[]>> = {
-  config: ['accounts', 'rules', 'rule_cursors', 'rule_applied', 'webhooks', 'webhook_cursors', 'webhook_deliveries', 'settings', 'legacy_import'],
+  config: ['accounts', 'rules', 'rule_cursors', 'rule_applied', 'webhooks', 'webhook_cursors', 'webhook_deliveries', 'settings', 'account_tombstones', 'legacy_import'],
   history: ['rule_runs', 'legacy_import'],
   audit: ['audit', 'legacy_import'],
   diag: ['log_lines', 'error_groups', 'error_samples', 'imap_traces', 'imap_trace_events', 'process_runs', 'diag_state'],
@@ -397,7 +407,21 @@ export const CONFIG_BOUNDED_TABLES = [
   'settings', 'diag_state',
   // legacy_import: one row per table copied from the single-file layout (≤ 9 per file)
   'legacy_import',
+  // account_tombstones: one row per deleted account only until its rows in the other files are removed (the
+  // delete, a retry at account creation, the start-up and daily sweep); bounded by account deletions, not traffic
+  'account_tombstones',
 ] as const;
+
+/**
+ * Tables OUTSIDE config.db that carry an account id and must lose an account's rows when it is deleted (the
+ * account delete leaves a tombstone until they are gone, src/store/accounts.ts). audit is deliberately absent: its
+ * rows outlive the account (the record of who did what). tests/store/account-tombstones.test.ts holds this equal to
+ * every table with an `account_id` column in history.db and diag.db.
+ */
+export const ACCOUNT_ROWS_ELSEWHERE: Readonly<Record<'history' | 'diag', readonly string[]>> = {
+  history: ['rule_runs'],
+  diag: ['log_lines', 'error_samples', 'error_groups', 'imap_trace_events', 'imap_traces'],
+};
 
 /** The growing logs: pruned by age and by row cap (pruneOld, capTable), within PRUNE_SCOPE. */
 export const PRUNED_TABLES = [

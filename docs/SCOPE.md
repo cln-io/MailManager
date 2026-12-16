@@ -220,7 +220,7 @@ and caps, and its own line in the startup log, the diagnose report and `GET /api
 
 | File | Variable | Tables | Back up? |
 |------|----------|--------|----------|
-| `config.db` | `MAILMANAGER_CONFIG_DB_PATH` | `accounts`, `rules`, `rule_cursors`, `rule_applied`, `webhooks`, `webhook_cursors`, `webhook_deliveries`, `settings` | yes: the configuration and the work state |
+| `config.db` | `MAILMANAGER_CONFIG_DB_PATH` | `accounts`, `rules`, `rule_cursors`, `rule_applied`, `webhooks`, `webhook_cursors`, `webhook_deliveries`, `settings`, `account_tombstones` | yes: the configuration and the work state |
 | `history.db` | `MAILMANAGER_HISTORY_DB_PATH` | `rule_runs` | optional (a view) |
 | `audit.db` | `MAILMANAGER_AUDIT_DB_PATH` | `audit` | optional (the `audit` log channel is the record) |
 | `diag.db` | `MAILMANAGER_DIAG_DB_PATH` | `log_lines`, `error_groups`, `error_samples`, `imap_traces`, `imap_trace_events`, `process_runs`, `diag_state` | no: delete it while stopped to start afresh |
@@ -235,6 +235,17 @@ the outbox row and the webhook's health. All of that is `config.db`. `rule_runs`
 progress marker it reports (the marker commits first, the run row after it: a crash in between may lose one view row,
 never re-apply an action); deleting an account removes its run rows right after the config transaction. `audit` is
 written alone and read only for listing. `diag.db` holds troubleshooting data only; losing it loses no state.
+**Deletes across files.** An account's rows in `history.db` (`rule_runs`) and `diag.db` (log lines, error samples
+and groups, IMAP traces carrying its id; `ACCOUNT_ROWS_ELSEWHERE` in `src/db.ts`, held equal to every `account_id`
+column of those files by a test) cannot be deleted in the config transaction. So that transaction also writes a row
+in `account_tombstones` (config.db) naming the files still to clean; each file's delete clears its entry and the row
+goes when none is left. While a tombstone remains — that file's delete failed, or the process died in between —
+creating an account with that id first retries the cleanup and, if it still fails, is refused (`409 conflict`,
+`retryable: true`); the start-up and daily sweep retry too, and `GET /api/v1/diagnose/storage` warns
+(`storage_account_cleanup_pending`). As a second line, every reader of per-account rows in another file shows only
+rows written since the account's `created_at`, so a remnant never appears under a re-created id. `audit` rows
+deliberately outlive their account (the record of who did what).
+
 Deleting `diag.db` or `audit.db` (with their `-wal` / `-shm`) while the service is stopped is safe: they are created
 empty at the next start (tested).
 
@@ -259,7 +270,8 @@ arguments, never the arguments (actor names clipped to 200).
 Two kinds of table:
 - **Bounded by configuration**: `accounts`, `rules`, `rule_cursors`, `rule_applied`, `webhooks` (at most 50 per
   account), `webhook_cursors`, `settings`, `diag_state`, `legacy_import`, `schema_versions` — a few rows per
-  account / rule / webhook / file. `rule_applied` (the
+  account / rule / webhook / file — and `account_tombstones` (a row per deleted account only until its rows in the
+  other files are gone). `rule_applied` (the
   engine's progress markers, §7) holds rows only for messages at or above their folder's cursor and loses them when
   the cursor passes; since the cursor moves after every handled message, at rest it holds at most the rules of each
   folder for the one message a poll stopped at (never more than `MAILMANAGER_RULES_MAX_PER_POLL` × rules).

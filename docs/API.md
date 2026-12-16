@@ -51,7 +51,7 @@ succeed. A 429 and some 503 replies carry `Retry-After` (seconds).
 | `folder_not_found` | 404 | the folder (or destination) does not exist | no |
 | `message_not_found` | 404 | the message id's UID is no longer in the folder (moved or expunged) | no |
 | `rule_not_found` | 404 | no such rule in this account | no |
-| `conflict` | 409 | e.g. an account id that already exists | no |
+| `conflict` | 409 | e.g. an account id that already exists (`retryable: true` while a deleted account of that id is still being cleaned up) | no (yes when `retryable` says so) |
 | `stale_message_id` | 409 | the folder's UIDVALIDITY changed: every id of that folder is void; list again | no |
 | `message_changed` | 409 | `expect_message_id` does not match the message's Message-ID; nothing was done | no |
 | `pgp_disabled` | 403 | a decrypt request while `MAILMANAGER_PGP_ENABLED` is false | no |

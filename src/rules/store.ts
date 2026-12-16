@@ -149,6 +149,7 @@ export function createRuleStore(db: Db, opts: RuleStoreOptions = {}): RuleStore 
   const qGetCursor = db.prepare('SELECT uidvalidity, last_uid FROM rule_cursors WHERE account_id = ? AND folder = ?');
   const qSetCursor = db.prepare(`INSERT INTO rule_cursors (account_id, folder, uidvalidity, last_uid, updated_at) VALUES (?, ?, ?, ?, ?)
     ON CONFLICT (account_id, folder) DO UPDATE SET uidvalidity = excluded.uidvalidity, last_uid = excluded.last_uid, updated_at = excluded.updated_at`);
+  const qAccountCreated = db.prepare('SELECT created_at FROM accounts WHERE id = ?');
   const qInsertRun = hdb.prepare(`INSERT INTO rule_runs (at, rule_id, account_id, folder, uidvalidity, uid, message_id, subject, outcome, actions, code)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
   const qGetProgress = db.prepare(`SELECT actions_done FROM rule_applied
@@ -270,8 +271,12 @@ export function createRuleStore(db: Db, opts: RuleStoreOptions = {}): RuleStore 
 
     listRuns(accountId, opts) {
       const limit = Math.min(RUNS_MAX_LIMIT, Math.max(1, Math.trunc(opts.limit) || 1));
-      const where = ['account_id = ?'];
-      const args: Array<string | number> = [accountId];
+      // defence in depth: rule_runs live in another file than accounts, so a remnant of a deleted account of the
+      // same id (its cleanup is guarded by a tombstone) is never shown — only rows since this account was created
+      const acc = qAccountCreated.get(accountId) as { created_at?: string } | undefined;
+      if (!acc?.created_at) return { runs: [], next_before_id: null };
+      const where = ['account_id = ?', 'at >= ?'];
+      const args: Array<string | number> = [accountId, acc.created_at];
       if (opts.before_id !== undefined) { where.push('id < ?'); args.push(opts.before_id); }
       if (opts.rule_id !== undefined) { where.push('rule_id = ?'); args.push(opts.rule_id); }
       args.push(limit);
