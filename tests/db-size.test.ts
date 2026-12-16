@@ -119,7 +119,7 @@ describe('DDL guard: no table grows unbounded', () => {
       case 'log_lines': db.prepare(`INSERT INTO log_lines (at, level, ch, msg, line, bytes) VALUES (?, 'warn', 'app', 'm', '{}', 2)`).run(at); break;
       case 'error_groups': db.prepare(`INSERT INTO error_groups (fingerprint, level, ch, template, count, first_seen, last_seen) VALUES (?, 'error', 'app', 'm', 1, ?, ?)`).run(`fp-${at}-${i}`, at, at); break;
       case 'error_samples': {
-        db.prepare(`INSERT INTO error_groups (fingerprint, level, ch, template, count, first_seen, last_seen) VALUES ('fp-live', 'error', 'app', 'm', 1, ?, ?) ON CONFLICT (fingerprint) DO NOTHING`).run(now, now);
+        db.prepare(`INSERT INTO error_groups (fingerprint, level, ch, template, count, first_seen, last_seen) VALUES ('fp-live', 'error', 'app', 'm', 1, ?, ?) ON CONFLICT (fingerprint, account_id) DO NOTHING`).run(now, now);
         db.prepare(`INSERT INTO error_samples (group_id, at, fields) VALUES ((SELECT id FROM error_groups WHERE fingerprint = 'fp-live'), ?, '{}')`).run(at);
         break;
       }

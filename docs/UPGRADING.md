@@ -72,6 +72,12 @@ layout. With only the old file back it is split again.
 as `config.db`, remove its `-wal` / `-shm`, start. `history.db`, `audit.db` and `diag.db` may be left out of a backup
 or deleted while stopped; they are recreated empty.
 
+**diag.db schema 2 (the error log).** The first start of a release with diag.db schema 2 drops and recreates the
+two error-log tables (`error_groups`, `error_samples`): from schema 2 on, one error group belongs to exactly one
+account (or to none: an instance-level error), so groups of schema 1 that may mix accounts are not carried over.
+The error log starts empty; the log history, restart markers and traces in diag.db are kept. diag.db holds no state
+any decision depends on, so nothing else changes.
+
 # Toolchain: Node, npm packages, actions, base image
 
 State on 2026-12-16: Node **26.15.0** (the 26 line is the current LTS, "Lithium"; Node 27 exists only as an alpha),

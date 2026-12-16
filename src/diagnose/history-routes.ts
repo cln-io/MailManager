@@ -6,10 +6,11 @@
  *   GET    /diagnose/errors/export       admin (scoped)        every visible group with its samples, NDJSON (audited errors.export)
  *   GET    /diagnose/errors/:id          admin (scoped)        one group + its samples
  *   PATCH  /diagnose/errors/:id          admin (scoped)        {state: open|acknowledged|resolved} (audited errors.state)
- *   DELETE /diagnose/errors?state=resolved|all   admin, unrestricted   purge (audited errors.purge)
+ *   DELETE /diagnose/errors?state=resolved|all   admin (scoped)        purge (audited errors.purge)
  *
- * Scoped like the audit log: an admin limited to some accounts sees only groups (and samples) of those accounts, and
- * only from each account's creation on; groups without an account are for unrestricted admins only.
+ * Scoped like the audit log: a group belongs to exactly one account (or to none: instance level). An admin limited to
+ * some accounts sees, changes, exports and purges only groups (and samples) of those accounts, and only from each
+ * account's creation on; instance-level groups are for unrestricted admins only.
  */
 import type { Request, Response, Router } from 'express';
 import { z } from 'zod';
@@ -126,14 +127,14 @@ export function registerHistoryRoutes(router: Router, deps: Deps, requireUnrestr
     }
   }));
 
-  router.delete('/diagnose/errors', requireRole('admin'), requireUnrestricted, (req: Request, res: Response) => {
+  router.delete('/diagnose/errors', requireRole('admin'), (req: Request, res: Response) => {
     const p = principalOf(res);
     try {
       const which = req.query.state === 'all' ? 'all' : req.query.state === 'resolved' ? 'resolved' : null;
       if (!which) throw new MailError('invalid_argument', 'state must be resolved or all.');
       const a = deps.audit.begin({ principal: p, via: 'rest', action: 'errors.purge', accountId: null, args: { state: which } });
       try {
-        const removed = purgeErrorGroups(diagDb(deps), which);
+        const removed = purgeErrorGroups(diagDb(deps), which, errorScopeOf(deps, p));
         a.done('ok');
         res.json({ removed });
       } catch (e) {

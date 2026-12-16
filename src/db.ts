@@ -271,7 +271,7 @@ ${LEGACY_IMPORT_DDL}
     },
   },
   diag: {
-    version: 1,
+    version: 2,
     migrations: {
       1: `
     CREATE TABLE IF NOT EXISTS log_lines (
@@ -375,6 +375,46 @@ ${LEGACY_IMPORT_DDL}
       value      TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
+  `,
+      // step 2: one error group belongs to exactly ONE scope: the unique key is (fingerprint, account_id), where
+      // account_id is NOT NULL and '' = an instance-level error (no account). diag.db is disposable: the step drops
+      // the step-1 error tables (rows that may mix accounts) and creates them anew (docs/UPGRADING.md).
+      2: `
+    DROP TABLE IF EXISTS error_samples;
+    DROP TABLE IF EXISTS error_groups;
+    CREATE TABLE error_groups (
+      id              INTEGER PRIMARY KEY AUTOINCREMENT,
+      fingerprint     TEXT NOT NULL,
+      account_id      TEXT NOT NULL DEFAULT '',
+      level           TEXT NOT NULL,
+      ch              TEXT NOT NULL,
+      code            TEXT,
+      template        TEXT NOT NULL,
+      frame           TEXT,
+      count           INTEGER NOT NULL DEFAULT 0,
+      first_seen      TEXT NOT NULL,
+      last_seen       TEXT NOT NULL,
+      versions        TEXT NOT NULL DEFAULT '[]',
+      last_request_id TEXT,
+      last_run_id     TEXT,
+      state           TEXT NOT NULL DEFAULT 'open',
+      state_at        TEXT,
+      state_by        TEXT,
+      UNIQUE (fingerprint, account_id)
+    );
+    CREATE INDEX IF NOT EXISTS error_groups_seen ON error_groups(last_seen);
+    CREATE INDEX IF NOT EXISTS error_groups_account ON error_groups(account_id, id);
+    CREATE TABLE error_samples (
+      id         INTEGER PRIMARY KEY AUTOINCREMENT,
+      group_id   INTEGER NOT NULL REFERENCES error_groups(id) ON DELETE CASCADE,
+      account_id TEXT NOT NULL DEFAULT '',
+      at         TEXT NOT NULL,
+      request_id TEXT,
+      run_id     TEXT,
+      fields     TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS error_samples_group ON error_samples(group_id, id);
+    CREATE INDEX IF NOT EXISTS error_samples_at ON error_samples(at);
   `,
     },
   },

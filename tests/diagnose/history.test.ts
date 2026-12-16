@@ -6,8 +6,12 @@
  */
 import { afterAll, beforeAll, describe, expect, it } from '@jest/globals';
 import request from 'supertest';
-import { memoryDatabases, openDb } from '../../src/db.js';
-import { createErrorLog, fingerprintOf, getErrorGroup, inputFromLine, listErrorGroups, normalizeTemplate, setErrorState, topFrame } from '../../src/diagnose/error-log.js';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { DB_SCHEMAS, memoryDatabases, openDb, schemaVersionOf } from '../../src/db.js';
+import { createErrorLog, errorCounts, fingerprintOf, getErrorGroup, inputFromLine, listErrorGroups, normalizeTemplate, purgeErrorGroups, setErrorState, topFrame } from '../../src/diagnose/error-log.js';
 import { createLogStore, queryLogHistory } from '../../src/diagnose/log-store.js';
 import { listProcessRuns, startProcessRun } from '../../src/diagnose/process-runs.js';
 import { createDiagRuntime, logBootLine } from '../../src/diagnose/runtime.js';
@@ -134,7 +138,7 @@ describe('error log', () => {
     const other = groups.find(x => x.ch === 'rules')!;
     setErrorState(db, other.id, 'acknowledged', 'key:admin', null);
     const v2 = createErrorLog(db, { version: '1.1.0', flushMs: 3_600_000 });
-    v2.push(rec({ level: 'warn', ch: 'mail', msg: 'mailbox call failed', code: 'timeout' }));
+    v2.push(rec({ level: 'warn', ch: 'mail', msg: 'mailbox call failed', code: 'timeout', account: 'soc' }));
     v2.push(rec({ level: 'error', ch: 'rules', msg: 'rule poll failed', code: 'internal' }));
     v2.flush();
     expect(getErrorGroup(db, g.id, null)).toMatchObject({ count: 9, versions: ['1.0.0', '1.1.0'], state: 'open', state_by: 'recurrence' });
@@ -154,6 +158,37 @@ describe('error log', () => {
     expect(listErrorGroups(db, {}, { accounts: [{ id: 'soc', created_at: '2025-01-01T00:00:00.000Z' }] }).groups.map(g => g.template)).toEqual(['a']);
     expect(listErrorGroups(db, {}, { accounts: [{ id: 'soc', created_at: '2026-06-01T00:00:00.000Z' }] }).groups).toEqual([]);
     expect(listErrorGroups(db, {}, { accounts: [] }).groups).toEqual([]);
+  });
+
+  it('one group per scope: the same error in two accounts is two groups; instance-level groups are for unrestricted callers only', () => {
+    const db = memoryDatabases().diag;
+    const e = createErrorLog(db, { version: 't' });
+    const line = (account?: string, request_id?: string) => rec({ t: '2026-01-01T00:00:00.000Z', level: 'warn', ch: 'mail', msg: 'mailbox call failed', code: 'timeout', ...(account ? { account } : {}), ...(request_id ? { request_id } : {}) });
+    e.push(line('soc', 'req-soc0000000000001'));
+    e.push(line('hr', 'req-hr00000000000001'));
+    e.push(line('hr', 'req-hr00000000000002'));
+    e.push(line());
+    e.flush();
+    const all = listErrorGroups(db, {}, null).groups;
+    expect(all.map(g => [g.account_id, g.count]).sort()).toEqual([['hr', 2], ['soc', 1], [null, 1]].sort());
+    const socOnly = { accounts: [{ id: 'soc', created_at: '2025-01-01T00:00:00.000Z' }] };
+    const visible = listErrorGroups(db, {}, socOnly).groups;
+    expect(visible).toHaveLength(1);
+    expect(visible[0]).toMatchObject({ account_id: 'soc', count: 1, last_request_id: 'req-soc0000000000001' });
+    const full = getErrorGroup(db, visible[0].id, socOnly)!;
+    expect(full.samples.map(x => x.account_id)).toEqual(['soc']);
+    expect(JSON.stringify(full)).not.toContain('req-hr');
+    expect(errorCounts(db, socOnly)).toEqual({ open: 1, acknowledged: 0, resolved: 0 });
+    const hrGroup = all.find(g => g.account_id === 'hr')!;
+    const instance = all.find(g => g.account_id === null)!;
+    expect(getErrorGroup(db, hrGroup.id, socOnly)).toBeNull();
+    expect(getErrorGroup(db, instance.id, socOnly)).toBeNull();
+    expect(setErrorState(db, hrGroup.id, 'resolved', 'x', socOnly)).toBeNull();
+    expect(setErrorState(db, instance.id, 'resolved', 'x', socOnly)).toBeNull();
+    expect(purgeErrorGroups(db, 'all', socOnly)).toBe(1);
+    expect(listErrorGroups(db, {}, null).groups.map(g => g.account_id).sort()).toEqual(['hr', null].sort());
+    expect(purgeErrorGroups(db, 'all', { accounts: [] })).toBe(0);
+    expect(purgeErrorGroups(db, 'all', null)).toBe(2);
   });
 
   it('stays bounded: a write failure drops and counts', () => {
@@ -312,5 +347,29 @@ describe('both stores on one shared connection', () => {
     s.flush();
     expect(s.stats()).toMatchObject({ queued: 0, written: 1 });
     s.stop();
+  });
+});
+
+describe('diag.db step 2', () => {
+  it('a step-1 file is upgraded: the error tables are dropped and created with the (fingerprint, account_id) key', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mm-diag2-'));
+    const path = join(dir, 'diag.db');
+    try {
+      const raw = new DatabaseSync(path);
+      raw.exec(DB_SCHEMAS.diag.migrations[1]);
+      raw.exec('CREATE TABLE schema_versions (file TEXT PRIMARY KEY, version INTEGER NOT NULL)');
+      raw.prepare("INSERT INTO schema_versions (file, version) VALUES ('diag', 1)").run();
+      raw.prepare("INSERT INTO error_groups (fingerprint, level, ch, template, first_seen, last_seen, account_id) VALUES ('f', 'warn', 'mail', 'm', 't', 't', 'soc')").run();
+      raw.prepare("INSERT INTO log_lines (at, level, ch, msg, line, bytes) VALUES ('t', 'info', 'app', 'kept', '{}', 2)").run();
+      raw.close();
+      const db = openDb(path, 'diag');
+      expect(schemaVersionOf(db, 'diag')).toBe(2);
+      expect(db.prepare('SELECT COUNT(*) AS n FROM error_groups').get()).toEqual({ n: 0 });
+      expect(db.prepare('SELECT COUNT(*) AS n FROM log_lines').get()).toEqual({ n: 1 });
+      db.prepare("INSERT INTO error_groups (fingerprint, account_id, level, ch, template, first_seen, last_seen) VALUES ('f', 'soc', 'warn', 'mail', 'm', 't', 't')").run();
+      db.prepare("INSERT INTO error_groups (fingerprint, account_id, level, ch, template, first_seen, last_seen) VALUES ('f', 'hr', 'warn', 'mail', 'm', 't', 't')").run();
+      expect(() => db.prepare("INSERT INTO error_groups (fingerprint, account_id, level, ch, template, first_seen, last_seen) VALUES ('f', 'hr', 'warn', 'mail', 'm', 't', 't')").run()).toThrow();
+      db.close();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });

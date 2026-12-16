@@ -4,6 +4,11 @@
  * ERROR_SAMPLES_PER_GROUP recent samples (`error_samples`), and a state: open → acknowledged / resolved. A resolved
  * group that happens again is reopened (state_by `recurrence`).
  *
+ * One group belongs to exactly ONE scope: the unique key is (fingerprint, account_id), with account_id '' for an
+ * error of no account (instance level). The same error in two accounts is two groups, so a caller limited to some
+ * accounts sees counts, samples and ids of those accounts only, and instance-level groups are for unrestricted
+ * admins only (every reader, state change, export and purge below takes the caller's scope).
+ *
  * Fingerprint = channel + closed error code + the message template with numbers and long hex runs normalized + the
  * top stack frame of OUR code (file + function, no line number, so it stays the same across builds).
  *
@@ -180,36 +185,39 @@ export function createErrorLog(db: Db, opts: { version: string; flushMs?: number
   let lastError: string | null = null;
   let flushing = false;
 
-  const qGroup = db.prepare('SELECT id, state, versions FROM error_groups WHERE fingerprint = ?');
+  const qGroup = db.prepare('SELECT id, state, versions FROM error_groups WHERE fingerprint = ? AND account_id = ?');
   const insGroup = db.prepare(`INSERT INTO error_groups (fingerprint, level, ch, code, template, frame, count, first_seen, last_seen, versions,
       last_request_id, last_run_id, account_id, state) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open')`);
   const updGroup = db.prepare(`UPDATE error_groups SET count = count + ?, last_seen = ?, level = CASE WHEN ? = 'error' THEN 'error' ELSE level END,
-      versions = ?, last_request_id = COALESCE(?, last_request_id), last_run_id = COALESCE(?, last_run_id), account_id = COALESCE(?, account_id),
+      versions = ?, last_request_id = COALESCE(?, last_request_id), last_run_id = COALESCE(?, last_run_id),
       state = CASE WHEN state = 'resolved' THEN 'open' ELSE state END,
       state_at = CASE WHEN state = 'resolved' THEN ? ELSE state_at END,
       state_by = CASE WHEN state = 'resolved' THEN 'recurrence' ELSE state_by END
     WHERE id = ?`);
-  const insSample = db.prepare('INSERT INTO error_samples (group_id, at, request_id, run_id, account_id, fields) VALUES (?, ?, ?, ?, ?, ?)');
+  const insSample = db.prepare('INSERT INTO error_samples (group_id, account_id, at, request_id, run_id, fields) VALUES (?, ?, ?, ?, ?, ?)');
   const trimSamples = db.prepare(`DELETE FROM error_samples WHERE group_id = ? AND id NOT IN
       (SELECT id FROM error_samples WHERE group_id = ? ORDER BY id DESC LIMIT ${ERROR_SAMPLES_PER_GROUP})`);
 
-  function writeOne(fp: string, p: Pending): void {
+  function writeOne(p: Pending): void {
     const i = p.input;
-    const row = qGroup.get(fp) as { id: number | bigint; state: string; versions: string } | undefined;
+    const fp = fingerprintOf(i);
+    const scope = i.account_id ?? '';
+    const row = qGroup.get(fp, scope) as { id: number | bigint; state: string; versions: string } | undefined;
     let id: number;
     let created = false;
     if (!row) {
       id = Number(insGroup.run(fp, i.level, i.ch, i.code, normalizeTemplate(i.template), i.frame, p.count, p.samples[0]?.at ?? i.at, i.at,
-        JSON.stringify([opts.version]), i.request_id, i.run_id, i.account_id).lastInsertRowid);
+        JSON.stringify([opts.version]), i.request_id, i.run_id, scope).lastInsertRowid);
       created = true;
     } else {
       id = Number(row.id);
       let versions: string[] = [];
       try { const v = JSON.parse(row.versions) as unknown; if (Array.isArray(v)) versions = v.filter((x): x is string => typeof x === 'string'); } catch { /* reset */ }
       if (!versions.includes(opts.version)) versions = [...versions, opts.version].slice(-MAX_VERSIONS);
-      updGroup.run(p.count, i.at, i.level, JSON.stringify(versions), i.request_id, i.run_id, i.account_id, i.at, id);
+      updGroup.run(p.count, i.at, i.level, JSON.stringify(versions), i.request_id, i.run_id, i.at, id);
     }
-    for (const s of p.samples) insSample.run(id, s.at, s.request_id, s.run_id, s.account_id, JSON.stringify(s.fields));
+    // every sample of a group carries the group's own account (the pending key includes it)
+    for (const s of p.samples) insSample.run(id, scope, s.at, s.request_id, s.run_id, JSON.stringify(s.fields));
     trimSamples.run(id, id);
     if (created) capTable(db, 'error_groups', ERROR_GROUPS_MAX_ROWS);
   }
@@ -223,7 +231,7 @@ export function createErrorLog(db: Db, opts: { version: string; flushMs?: number
     try {
       db.exec('BEGIN IMMEDIATE');
       try {
-        for (const [fp, p] of batch) writeOne(fp, p);
+        for (const [, p] of batch) writeOne(p);
         db.exec('COMMIT');
         written += batch.length;
       } catch (e) {
@@ -247,16 +255,17 @@ export function createErrorLog(db: Db, opts: { version: string; flushMs?: number
 
   function record(input: ErrorInput, sync = false): void {
     if (stopped && !sync) return;
-    const fp = fingerprintOf(input);
-    const p = pending.get(fp);
+    // one pending entry per (fingerprint, account): occurrences of two accounts never merge
+    const key = `${fingerprintOf(input)}\u0000${input.account_id ?? ''}`;
+    const p = pending.get(key);
     if (p) {
       p.count++;
-      p.input = { ...input, request_id: input.request_id ?? p.input.request_id, run_id: input.run_id ?? p.input.run_id, account_id: input.account_id ?? p.input.account_id };
+      p.input = { ...input, request_id: input.request_id ?? p.input.request_id, run_id: input.run_id ?? p.input.run_id };
       p.samples.push(input);
       if (p.samples.length > ERROR_SAMPLES_PER_GROUP) p.samples.shift();
     } else {
       if (pending.size >= MAX_PENDING) { dropped++; return; }
-      pending.set(fp, { input, count: 1, samples: [input] });
+      pending.set(key, { input, count: 1, samples: [input] });
     }
     if (sync) flush(); else schedule();
   }
@@ -284,7 +293,7 @@ export function createErrorLog(db: Db, opts: { version: string; flushMs?: number
 interface GroupRow {
   id: number | bigint; fingerprint: string; level: string; ch: string; code: string | null; template: string; frame: string | null;
   count: number | bigint; first_seen: string; last_seen: string; versions: string; last_request_id: string | null; last_run_id: string | null;
-  account_id: string | null; state: string; state_at: string | null; state_by: string | null;
+  account_id: string; state: string; state_at: string | null; state_by: string | null;
 }
 
 function toGroup(r: GroupRow): ErrorGroup {
@@ -293,12 +302,15 @@ function toGroup(r: GroupRow): ErrorGroup {
   return {
     id: Number(r.id), fingerprint: r.fingerprint, level: r.level, ch: r.ch, code: r.code, template: r.template, frame: r.frame,
     count: Number(r.count), first_seen: r.first_seen, last_seen: r.last_seen, versions, last_request_id: r.last_request_id,
-    last_run_id: r.last_run_id, account_id: r.account_id,
+    last_run_id: r.last_run_id, account_id: r.account_id === '' ? null : r.account_id,
     state: (ERROR_STATES as readonly string[]).includes(r.state) ? r.state as ErrorState : 'open', state_at: r.state_at, state_by: r.state_by,
   };
 }
 
-/** The scope as SQL: an unrestricted caller sees everything; a restricted one only its accounts' groups seen since each account's creation. */
+/**
+ * The scope as SQL: an unrestricted caller sees everything; a restricted one only its accounts' groups (never an
+ * instance-level '' group), and of each account only what was seen since the account's creation.
+ */
 function scopeSql(scope: ErrorScope, col = 'account_id', seen = 'last_seen'): { sql: string; args: string[] } | null {
   if (scope === null) return { sql: '', args: [] };
   if (!scope.accounts.length) return null;
@@ -334,11 +346,11 @@ export function getErrorGroup(db: Db, id: number, scope: ErrorScope): (ErrorGrou
   // samples of a scoped caller: only those of the caller's accounts since each account's creation
   const ss = scopeSql(scope, 'account_id', 'at');
   const samples = (db.prepare(`SELECT at, request_id, run_id, account_id, fields FROM error_samples WHERE group_id = ?${ss && ss.sql ? ` AND ${ss.sql}` : ''} ORDER BY id DESC`)
-    .all(id, ...(ss?.args ?? [])) as Array<{ at: string; request_id: string | null; run_id: string | null; account_id: string | null; fields: string }>)
+    .all(id, ...(ss?.args ?? [])) as Array<{ at: string; request_id: string | null; run_id: string | null; account_id: string; fields: string }>)
     .map(r => {
       let fields: Record<string, unknown> = {};
       try { fields = JSON.parse(r.fields) as Record<string, unknown>; } catch { /* none */ }
-      return { at: r.at, request_id: r.request_id, run_id: r.run_id, account_id: r.account_id, fields };
+      return { at: r.at, request_id: r.request_id, run_id: r.run_id, account_id: r.account_id === '' ? null : r.account_id, fields };
     });
   return { ...g, samples };
 }
@@ -351,9 +363,12 @@ export function setErrorState(db: Db, id: number, state: ErrorState, by: string,
   return row ? toGroup(row) : null;
 }
 
-/** Deletes groups (and their samples): all, or only resolved ones; unrestricted callers only (checked by the route). */
-export function purgeErrorGroups(db: Db, which: 'resolved' | 'all'): number {
-  return Number(db.prepare(`DELETE FROM error_groups${which === 'resolved' ? " WHERE state = 'resolved'" : ''}`).run().changes);
+/** Deletes groups (and their samples) the caller may see: all, or only resolved ones. */
+export function purgeErrorGroups(db: Db, which: 'resolved' | 'all', scope: ErrorScope): number {
+  const s = scopeSql(scope);
+  if (!s) return 0;
+  const where = [...(which === 'resolved' ? ["state = 'resolved'"] : []), ...(s.sql ? [s.sql] : [])];
+  return Number(db.prepare(`DELETE FROM error_groups${where.length ? ` WHERE ${where.join(' AND ')}` : ''}`).run(...s.args).changes);
 }
 
 export function errorCounts(db: Db, scope: ErrorScope): Record<ErrorState, number> {

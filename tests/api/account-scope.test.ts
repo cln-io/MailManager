@@ -99,7 +99,6 @@ const CASES: Case[] = [
   { method: 'post', path: () => '/diagnose/storage/config/backup', keys: ['scopedAdmin'] },
   { method: 'get', path: () => '/diagnose/logs/history', keys: ['scopedAdmin'] },
   { method: 'get', path: () => '/diagnose/logs/history?account=hr', keys: ['scopedAdmin'] },
-  { method: 'delete', path: () => '/diagnose/errors?state=all', keys: ['scopedAdmin'] },
   // the error log is scoped like audit: another account's group is "not found"
   { method: 'get', path: () => `/diagnose/errors/${eid}`, keys: ['scopedAdmin'] },
   { method: 'patch', path: () => `/diagnose/errors/${eid}`, body: { state: 'resolved' }, keys: ['scopedAdmin'] },
@@ -154,8 +153,11 @@ describe('REST: a restricted key against another account', () => {
     expect(exp.status).toBe(200);
     expect(exp.text).not.toContain('hr mailbox');
     expect(exp.text).toContain('soc mailbox');
-    // the hr group is untouched
+    // a purge by the restricted admin removes only its own accounts' groups; hr's group is untouched
+    const purge = await request(h.url).delete('/api/v1/diagnose/errors?state=all').set('Host', HOST).set('Authorization', `Bearer ${h.apiKey('scopedAdmin')}`);
+    expect(purge.status).toBe(200);
     expect(h.deps.diag!.db.prepare('SELECT state FROM error_groups WHERE id = ?').get(eid)).toEqual({ state: 'open' });
+    expect(h.deps.diag!.db.prepare("SELECT COUNT(*) AS n FROM error_groups WHERE account_id = 'soc'").get()).toEqual({ n: 0 });
   });
 });
 
