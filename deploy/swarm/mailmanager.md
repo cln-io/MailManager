@@ -22,8 +22,11 @@ Service: `mailmanager_app` — 1 replica, pinned to `SWARM-NODE-1.EXAMPLE.TEST` 
 one process owns the database and the mailbox connections, docs/SCOPE.md §12). `update_config.order: stop-first`
 so two tasks never share the file.
 
-Volume: `mailmanager-data` (external) → `/data` (`mailmanager.db`: accounts, rules, rule cursors and progress
-markers, rule runs, audit; no mail content except rule-run subjects clipped to 200 characters).
+Volume: `mailmanager-data` (external) → `/data`, four SQLite files (docs/SCOPE.md §9): `config.db` (accounts, rules,
+webhooks, cursors and progress markers — back this one up), `history.db` (rule runs), `audit.db`, `diag.db`
+(troubleshooting data, disposable). No mail content except rule-run subjects clipped to 200 characters. An install
+from an earlier release still has `mailmanager.db`: it is split into the four files at the first start and kept as
+`mailmanager.db.migrated-<date>` (docs/UPGRADING.md "Storage"); the volume needs about twice its size free once.
 
 Audit record: the `audit` table is a capped view. The full record is the container log channel `audit` (one JSON
 line per event on stdout, never dropped by `LOG_LEVEL`) — ship the service's logs to your log store

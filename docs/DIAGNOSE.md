@@ -1,6 +1,6 @@
 # Remote diagnosis
 
-Four read-only routes under `/api/v1/diagnose` for an operator who cannot shell into production. Everything they
+Read-only routes under `/api/v1/diagnose` (plus three audited storage maintenance routes) for an operator who cannot shell into production. Everything they
 return is **paste-safe**: you can put the output in a ticket or a chat without leaking anything private.
 The CLI wraps them: `mailmanager whoami | diagnose | logs | accounts test <id>` (docs/CLI.md).
 
@@ -15,6 +15,8 @@ Code: `src/diagnose/` — `routes.ts` (wiring, `registerDiagnoseRoutes(router, d
 | `GET /api/v1/diagnose/logs` | admin **without an account restriction** |
 | `POST /api/v1/diagnose/accounts/:id/test` | admin; the account must be in the caller's allow list (if it has one) |
 | `GET /api/v1/diagnose/whoami` | any authenticated caller |
+| `GET /api/v1/diagnose/storage` | admin **without an account restriction** |
+| `POST /api/v1/diagnose/storage/:db/vacuum` · `/checkpoint` · `/backup` | admin **without an account restriction**; audited (`storage.vacuum`, `storage.checkpoint`, `storage.backup`) |
 
 **Restricted admins.** An admin whose identity carries an account allow list (an API key with `accounts`, so
 `Principal.accounts` is not null) gets `403 forbidden` — "The diagnose report and log ring need an admin without an
@@ -112,6 +114,32 @@ signature did not verify names nobody. To follow, pass the reply's `last_seq` as
 `role_source` is the rule that gave the role: `group_admin`, `group_write`, `group_read`, `read_open` (no read group
 configured: every valid token may read) or `api_key`. `api_key_name` is the key's configured name (API keys only);
 a user's name is never returned.
+
+### `GET /api/v1/diagnose/storage` — the database files
+
+One entry per file (`config`, `history`, `audit`, `diag`; docs/SCOPE.md §9): `file` (basename only, never a
+directory), `schema_version` / `schema_current`, `page_size`, `page_count`, `freelist_count` (free pages a vacuum
+would give back), `size_bytes` (pages in use), `file_bytes`, `wal_bytes`, `quick_check` (`ok` / `problems found` /
+`could not run`; `?quick_check=false` skips it — it reads every page), `tables` (rows; for pruned tables also
+`oldest_at`, `newest_at`, `cap`, `cap_used_pct`) and `backups` (backup files of that database in the data directory,
+name + bytes). Top level: `state` (`fresh` / `current` / `migrated` / `error`), `legacy` (the kept single-file
+database of an earlier release: name, bytes, when it was split), `last_prune` (time, ms, rows removed per table) and
+`findings`:
+
+| Code | Level | Means |
+|------|-------|-------|
+| `storage_quick_check` | error | `PRAGMA quick_check` found a problem in that file: restore it from a backup (diag.db / audit.db may simply be deleted while stopped) |
+| `storage_free_pages` | info | more than 32 MiB and half the file are free pages: `POST …/storage/<db>/vacuum` |
+| `storage_over_cap` | warn | a pruned table is over 110 % of its cap: the prune is not keeping up or failing (channel `db`) |
+| `storage_backups_full` | info | five backups of that file are in the data directory: new ones are refused until old ones go |
+| `storage_legacy_kept` | info | legacy database kept — delete when satisfied (docs/UPGRADING.md) |
+| `storage_split_failed` | error | the one-time split of the legacy database failed; the code says why (docs/UPGRADING.md) |
+
+`POST /api/v1/diagnose/storage/:db/vacuum` rebuilds the file (`VACUUM`; the file is locked meanwhile), `…/checkpoint`
+moves the WAL into the file and truncates it, `…/backup` writes `<db>.backup-<YYYYMMDDTHHMMSSZ>.db` next to it
+(`VACUUM INTO`, a consistent copy while the service runs; at most five, then `409 conflict`). Each answers the file
+name, timings and byte counts; `409 conflict` while that file is busy (another maintenance call, an open
+transaction, a lock held elsewhere), `400 invalid_argument` for another name.
 
 ## What these routes never return
 

@@ -32,6 +32,8 @@ export function makeConfig(over: Partial<Config> = {}): Config {
     port: 3000,
     logLevel: 'info',
     dbPath: ':memory:',
+    dbPaths: { config: ':memory:', history: ':memory:', audit: ':memory:', diag: ':memory:' },
+    logHistory: { maxLines: 20_000, days: 7, maxBytes: 16 * 1024 * 1024 },
     retentionDays: 30,
     auditMaxRows: 5000,
     auditMinKeepHours: 24,

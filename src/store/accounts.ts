@@ -5,6 +5,7 @@
  * The store validates what it is given (id shape, ports, enums) and throws MailError('invalid_argument') with
  * fixed text; the REST layer validates first with zod, so a store error here is a programming error caught.
  */
+import { log } from '../log.js';
 import { ACCOUNT_ID_RE, ERROR_STATUS, MailError, type Account, type AccountCreate, type AccountPatch, type AccountStore, type Db, type ErrorCode, type TlsMode } from '../types.js';
 
 interface Row {
@@ -65,8 +66,20 @@ function check(a: Omit<Account, 'created_at' | 'updated_at' | 'last_ok_at' | 'la
   if (!Number.isInteger(a.poll_interval_sec) || a.poll_interval_sec < 5 || a.poll_interval_sec > 86_400) throw invalid('poll_interval_sec');
 }
 
-export function createAccountStore(db: Db, now: () => Date = () => new Date()): AccountStore {
+export interface AccountStoreOptions {
+  /**
+   * history.db (rule_runs), when it is another file than `db`: an account's runs are deleted there right after the
+   * config transaction that deletes the account (a view row; a crash in between leaves rows of a gone account that
+   * nothing reads as state — they age out with the prune).
+   */
+  history?: Db;
+}
+
+export function createAccountStore(db: Db, now: () => Date = () => new Date(), opts: AccountStoreOptions = {}): AccountStore {
   const ts = (): string => now().toISOString();
+  const hasTable = (d: Db, t: string): boolean => !!d.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = ?").get(t);
+  const runsHere = hasTable(db, 'rule_runs');
+  const history = opts.history && opts.history !== db ? opts.history : null;
   const getStmt = db.prepare('SELECT * FROM accounts WHERE id = ?');
   const get = (id: string): Account | null => {
     const r = getStmt.get(id) as Row | undefined;
@@ -139,11 +152,16 @@ export function createAccountStore(db: Db, now: () => Date = () => new Date()): 
         db.prepare('DELETE FROM webhook_deliveries WHERE account_id = ?').run(id);
         db.prepare('DELETE FROM webhook_cursors WHERE account_id = ?').run(id);
         db.prepare('DELETE FROM webhooks WHERE account_id = ?').run(id);
-        db.prepare('DELETE FROM rule_runs WHERE account_id = ?').run(id);
+        if (runsHere) db.prepare('DELETE FROM rule_runs WHERE account_id = ?').run(id);
         db.prepare('DELETE FROM rule_cursors WHERE account_id = ?').run(id);
         db.prepare('DELETE FROM rules WHERE account_id = ?').run(id);
         const n = Number(db.prepare('DELETE FROM accounts WHERE id = ?').run(id).changes);
         db.exec('COMMIT');
+        if (history) {
+          try { history.prepare('DELETE FROM rule_runs WHERE account_id = ?').run(id); } catch (e) {
+            log.db.warn('rule runs of a deleted account could not be removed from history.db; they age out with the prune', { account: id, error: e instanceof Error ? e.name : 'error' });
+          }
+        }
         return n > 0;
       } catch (e) {
         db.exec('ROLLBACK');

@@ -5,6 +5,8 @@
  *   POST /diagnose/accounts/:id/test  admin                 staged connection test, nothing private added
  *   GET  /diagnose/logs               admin, unrestricted   the in-memory log ring (ring.ts)
  *   GET  /diagnose/whoami             any authenticated caller (only the caller's own facts)
+ *   GET  /diagnose/storage            admin, unrestricted   per-file facts + PRAGMA quick_check (src/storage/ops.ts)
+ *   POST /diagnose/storage/:db/vacuum|checkpoint|backup     admin, unrestricted, audited (storage.*)
  *
  * "Unrestricted" = Principal.accounts === null. The report and the log ring are process-wide (log lines without an
  * account field would leak another account's activity if we tried to filter), so an admin limited to some accounts
@@ -18,6 +20,8 @@ import { asyncRoute, authInfoOf, principalOf, requireRole, sendError } from '../
 import { MailError, type Deps } from '../types.js';
 import { accountTest, diagnoseReport, logs, parseLogsQuery, whoami } from './handlers.js';
 import { installLogRing } from './ring.js';
+import { backupDb, checkpointDb, parseDbName, storageReport, vacuumDb } from '../storage/ops.js';
+import { log } from '../log.js';
 
 export { installLogRing } from './ring.js';
 
@@ -50,6 +54,36 @@ export function registerDiagnoseRoutes(router: Router, deps: Deps): void {
     const id = String(req.params.id ?? '');
     res.json(await accountTest(deps, principalOf(res), id));
   }));
+
+  router.get('/diagnose/storage', requireRole('admin'), requireUnrestricted, (req: Request, res: Response) => {
+    try {
+      res.set('Cache-Control', 'no-store');
+      res.json(storageReport(deps, { quickCheck: req.query.quick_check !== 'false' }));
+    } catch (e) { sendError(res, e); }
+  });
+
+  const STORAGE_OPS = {
+    vacuum: { run: vacuumDb, action: 'storage.vacuum' },
+    checkpoint: { run: checkpointDb, action: 'storage.checkpoint' },
+    backup: { run: backupDb, action: 'storage.backup' },
+  } as const;
+  for (const op of Object.keys(STORAGE_OPS) as Array<keyof typeof STORAGE_OPS>) {
+    router.post(`/diagnose/storage/:db/${op}`, requireRole('admin'), requireUnrestricted, (req: Request, res: Response) => {
+      const p = principalOf(res);
+      let a: ReturnType<Deps['audit']['begin']> | null = null;
+      try {
+        const name = parseDbName(req.params.db);
+        a = deps.audit.begin({ principal: p, via: 'rest', action: STORAGE_OPS[op].action, accountId: null, args: { db: name } });
+        const out = STORAGE_OPS[op].run(deps, name);
+        a.done('ok');
+        log.db.info(`storage ${op} done`, { db: name, ms: out.ms });
+        res.json(out);
+      } catch (e) {
+        a?.done('error', e instanceof MailError ? e.code : 'internal');
+        sendError(res, e);
+      }
+    });
+  }
 
   router.get('/diagnose', requireRole('admin'), requireUnrestricted, asyncRoute(async (_req: Request, res: Response) => {
     res.set('Cache-Control', 'no-store');

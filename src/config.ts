@@ -57,6 +57,29 @@ function boolSetting(env: NodeJS.ProcessEnv, name: string, def: boolean, errors:
   return b ?? def;
 }
 
+/**
+ * The four database files: an explicit MAILMANAGER_<NAME>_DB_PATH, else `<name>.db` next to MAILMANAGER_DB_PATH
+ * (its directory is the data directory). Every file needs its own path, different from the legacy file.
+ */
+export function databasePaths(legacy: string, explicit: Record<'config' | 'history' | 'audit' | 'diag', string | undefined>, errors: string[]): Config['dbPaths'] {
+  const memory = legacy === ':memory:';
+  const dir = memory ? '' : (legacy.includes('/') ? legacy.slice(0, legacy.lastIndexOf('/')) || '/' : '.');
+  const out = {} as Config['dbPaths'];
+  for (const name of ['config', 'history', 'audit', 'diag'] as const) {
+    const v = (explicit[name] ?? '').trim();
+    out[name] = v || (memory ? ':memory:' : `${dir === '/' ? '' : dir}/${name}.db`);
+  }
+  const files = Object.entries(out).filter(([, p]) => p !== ':memory:');
+  const seen = new Map<string, string>();
+  for (const [name, p] of files) {
+    const other = seen.get(p);
+    if (other) errors.push(`MAILMANAGER_${name.toUpperCase()}_DB_PATH and MAILMANAGER_${other.toUpperCase()}_DB_PATH name the same file`);
+    seen.set(p, name);
+    if (!memory && p === legacy) errors.push(`MAILMANAGER_${name.toUpperCase()}_DB_PATH names the legacy file MAILMANAGER_DB_PATH`);
+  }
+  return out;
+}
+
 function intSetting(env: NodeJS.ProcessEnv, name: string, def: number, min: number, max: number, errors: string[]): number {
   const raw = (env[name] ?? '').trim();
   if (!raw) return def;
@@ -290,6 +313,9 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const logLevel = levels.find(l => l === levelRaw) ?? 'info';
   if (levelRaw && !levels.some(l => l === levelRaw)) errors.push(`LOG_LEVEL="${levelRaw.slice(0, 20)}" is not one of ${levels.join(', ')}`);
   const dbPath = (env.MAILMANAGER_DB_PATH ?? '').trim() || '/data/mailmanager.db';
+  const dbPaths = databasePaths(dbPath, {
+    config: env.MAILMANAGER_CONFIG_DB_PATH, history: env.MAILMANAGER_HISTORY_DB_PATH, audit: env.MAILMANAGER_AUDIT_DB_PATH, diag: env.MAILMANAGER_DIAG_DB_PATH,
+  }, errors);
   const retentionDays = intSetting(env, 'MAILMANAGER_RETENTION_DAYS', DEFAULT_RETENTION_DAYS, 0, 36_500, errors);
   const auditMaxRows = intSetting(env, 'MAILMANAGER_AUDIT_MAX_ROWS', DEFAULT_AUDIT_MAX_ROWS, 0, 10_000_000, errors);
   const auditMinKeepHours = intSetting(env, 'MAILMANAGER_AUDIT_MIN_KEEP_HOURS', DEFAULT_AUDIT_MIN_KEEP_HOURS, 0, 8760, errors);
@@ -298,6 +324,11 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): Config {
   if (auditMaxRows > 0 && auditHardMaxRows < auditMaxRows) errors.push(`MAILMANAGER_AUDIT_HARD_MAX_ROWS (${auditHardMaxRows}) must be at least MAILMANAGER_AUDIT_MAX_ROWS (${auditMaxRows})`);
   const ruleRunsMaxRows = intSetting(env, 'MAILMANAGER_RULE_RUNS_MAX_ROWS', DEFAULT_RULE_RUNS_MAX_ROWS, 0, 10_000_000, errors);
   const logRingSize = intSetting(env, 'MAILMANAGER_LOG_RING_SIZE', DEFAULT_LOG_RING_SIZE, 0, 50_000, errors);
+  const logHistory = {
+    maxLines: intSetting(env, 'MAILMANAGER_LOG_HISTORY_MAX_LINES', 20_000, 0, 1_000_000, errors),
+    days: intSetting(env, 'MAILMANAGER_LOG_HISTORY_DAYS', 7, 1, 365, errors),
+    maxBytes: intSetting(env, 'MAILMANAGER_LOG_HISTORY_MAX_BYTES', 16 * 1024 * 1024, 1024 * 1024, 1024 * 1024 * 1024, errors),
+  };
 
   // ---- source link (AGPL-3.0 §13): an invalid value is a configuration error and falls back to the default
   const sourceUrl = absoluteUrl(env, 'MAILMANAGER_SOURCE_URL', errors)?.href ?? DEFAULT_SOURCE_URL;
@@ -483,7 +514,7 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): Config {
   // Fail closed: an unknown MAILMANAGER_* variable (retired name, typo) is an error, named but never echoed
   for (const name of unknownServerVars(env)) errors.push(`${name} is not a setting of this server (retired name or typo?); remove or rename it`);
 
-  const config: Config = { port, logLevel, dbPath, retentionDays, auditMaxRows, auditMinKeepHours, auditHardMaxRows, ruleRunsMaxRows, logRingSize, sourceUrl, auth, api, mail, rules, mcp, ui, webhooks, errors, mcpErrors, uiErrors, warnings };
+  const config: Config = { port, logLevel, dbPath, dbPaths, retentionDays, auditMaxRows, auditMinKeepHours, auditHardMaxRows, ruleRunsMaxRows, logRingSize, logHistory, sourceUrl, auth, api, mail, rules, mcp, ui, webhooks, errors, mcpErrors, uiErrors, warnings };
   configSources.set(config, { apiKeys: keysSecret.source, imapCredentials: credSecret.source, uiProxySecret: uiSecret.source, pgpKeys: pgpSecret.source, webhookSecrets: secretSource(env, 'MAILMANAGER_WEBHOOK_SECRETS') });
   return config;
 }

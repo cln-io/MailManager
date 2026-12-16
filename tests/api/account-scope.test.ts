@@ -83,6 +83,13 @@ const CASES: Case[] = [
   { method: 'post', path: () => `/accounts/hr/webhook-deliveries/${did}/retry`, keys: ['scopedAdmin'] },
   { method: 'get', path: () => '/audit?account=hr', keys: ['scopedAdmin'] },
   { method: 'post', path: () => '/diagnose/accounts/hr/test', keys: ['scopedAdmin'] },
+  // process-wide diagnose routes: an admin with an account allow list is refused outright
+  { method: 'get', path: () => '/diagnose', keys: ['scopedAdmin'] },
+  { method: 'get', path: () => '/diagnose/logs', keys: ['scopedAdmin'] },
+  { method: 'get', path: () => '/diagnose/storage', keys: ['scopedAdmin'] },
+  { method: 'post', path: () => '/diagnose/storage/diag/vacuum', keys: ['scopedAdmin'] },
+  { method: 'post', path: () => '/diagnose/storage/diag/checkpoint', keys: ['scopedAdmin'] },
+  { method: 'post', path: () => '/diagnose/storage/config/backup', keys: ['scopedAdmin'] },
 ];
 
 function send(c: Case, key: ApiKeyKind): request.Test {

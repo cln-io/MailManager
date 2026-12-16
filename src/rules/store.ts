@@ -129,11 +129,14 @@ function assertHeaderCap(others: Rule[], next: Pick<Rule, 'enabled' | 'folder' |
 export interface RuleStoreOptions {
   /** Newest rule_runs rows kept by the inline cap guard (0 = no cap); default DEFAULT_RULE_RUNS_MAX_ROWS. */
   maxRuns?: number;
+  /** history.db (rule_runs); default `db` (one connection holding every table, tests). */
+  history?: Db;
 }
 
 export function createRuleStore(db: Db, opts: RuleStoreOptions = {}): RuleStore {
+  const hdb = opts.history ?? db;
   // rule_runs row cap (docs/SCOPE.md §9): every CAP_CHECK_EVERY inserts only the newest rows are kept
-  const runsCapGuard = createCapGuard(db, 'rule_runs', opts.maxRuns ?? DEFAULT_RULE_RUNS_MAX_ROWS);
+  const runsCapGuard = createCapGuard(hdb, 'rule_runs', opts.maxRuns ?? DEFAULT_RULE_RUNS_MAX_ROWS);
   const qList = db.prepare('SELECT * FROM rules WHERE account_id = ? ORDER BY priority, id');
   const qGet = db.prepare('SELECT * FROM rules WHERE account_id = ? AND id = ?');
   const qInsert = db.prepare(`INSERT INTO rules (account_id, name, enabled, priority, folder, match, actions, stop, mode, created_at, updated_at)
@@ -146,7 +149,7 @@ export function createRuleStore(db: Db, opts: RuleStoreOptions = {}): RuleStore 
   const qGetCursor = db.prepare('SELECT uidvalidity, last_uid FROM rule_cursors WHERE account_id = ? AND folder = ?');
   const qSetCursor = db.prepare(`INSERT INTO rule_cursors (account_id, folder, uidvalidity, last_uid, updated_at) VALUES (?, ?, ?, ?, ?)
     ON CONFLICT (account_id, folder) DO UPDATE SET uidvalidity = excluded.uidvalidity, last_uid = excluded.last_uid, updated_at = excluded.updated_at`);
-  const qInsertRun = db.prepare(`INSERT INTO rule_runs (at, rule_id, account_id, folder, uidvalidity, uid, message_id, subject, outcome, actions, code)
+  const qInsertRun = hdb.prepare(`INSERT INTO rule_runs (at, rule_id, account_id, folder, uidvalidity, uid, message_id, subject, outcome, actions, code)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
   const qGetProgress = db.prepare(`SELECT actions_done FROM rule_applied
     WHERE account_id = ? AND folder = ? AND uidvalidity = ? AND uid = ? AND rule_id = ?`);
@@ -245,14 +248,14 @@ export function createRuleStore(db: Db, opts: RuleStoreOptions = {}): RuleStore 
 
     recordRun(run, opts = {}) {
       const at = new Date().toISOString();
-      tx(() => {
-        qInsertRun.run(at, run.rule_id, run.account_id, run.folder, run.uidvalidity ?? null, run.uid,
-          run.message_id === null || run.message_id === undefined ? null : clipText(run.message_id, RUN_MESSAGE_ID_MAX),
-          clipText(run.subject ?? '', RUN_SUBJECT_MAX), run.outcome, JSON.stringify(run.actions ?? []), run.code);
-        if (opts.actionsDone !== undefined && run.uidvalidity !== null && run.uidvalidity !== undefined) {
-          qSetProgress.run(run.account_id, run.folder, run.uidvalidity, run.uid, run.rule_id, Math.max(0, Math.trunc(opts.actionsDone)), at);
-        }
-      });
+      // The progress marker (config.db, state) commits FIRST, the run row (history.db, a view) after it: they are in
+      // different files, and a crash in between may lose one view row, never re-apply an action (docs/SCOPE.md §9)
+      if (opts.actionsDone !== undefined && run.uidvalidity !== null && run.uidvalidity !== undefined) {
+        qSetProgress.run(run.account_id, run.folder, run.uidvalidity, run.uid, run.rule_id, Math.max(0, Math.trunc(opts.actionsDone)), at);
+      }
+      qInsertRun.run(at, run.rule_id, run.account_id, run.folder, run.uidvalidity ?? null, run.uid,
+        run.message_id === null || run.message_id === undefined ? null : clipText(run.message_id, RUN_MESSAGE_ID_MAX),
+        clipText(run.subject ?? '', RUN_SUBJECT_MAX), run.outcome, JSON.stringify(run.actions ?? []), run.code);
       runsCapGuard();
     },
 
@@ -272,7 +275,7 @@ export function createRuleStore(db: Db, opts: RuleStoreOptions = {}): RuleStore 
       if (opts.before_id !== undefined) { where.push('id < ?'); args.push(opts.before_id); }
       if (opts.rule_id !== undefined) { where.push('rule_id = ?'); args.push(opts.rule_id); }
       args.push(limit);
-      const rows = db.prepare(`SELECT * FROM rule_runs WHERE ${where.join(' AND ')} ORDER BY id DESC LIMIT ?`).all(...args) as unknown as RunRow[];
+      const rows = hdb.prepare(`SELECT * FROM rule_runs WHERE ${where.join(' AND ')} ORDER BY id DESC LIMIT ?`).all(...args) as unknown as RunRow[];
       const out: RuleRun[] = [];
       for (const row of rows) {
         const r = rowToRun(row);

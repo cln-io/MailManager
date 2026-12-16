@@ -75,6 +75,6 @@ describe('audit log', () => {
     expect(audit.list({ limit: 10, action: 'rule.update' })).toHaveLength(2);
     expect(listAudit(db, { limit: 10, account_ids: ['soc'] }).map(r => r.id)).toEqual([3, 2, 1]);
     expect(listAudit(db, { limit: 10, account_ids: [] })).toEqual([]);
-    expect(pruneOld(db, { days: 5, auditMaxRows: 0, ruleRunsMaxRows: 0 }, clock + 10 * 86_400_000)).toEqual({ rule_runs: 0, audit: 5, webhook_deliveries: 0 });
+    expect(pruneOld(db, { days: 5, auditMaxRows: 0, ruleRunsMaxRows: 0 }, clock + 10 * 86_400_000)).toMatchObject({ rule_runs: 0, audit: 5, webhook_deliveries: 0 });
   });
 });

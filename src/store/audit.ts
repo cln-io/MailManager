@@ -50,6 +50,9 @@ export const AUDIT_ACTIONS: Readonly<Record<string, { changes: boolean }>> = Obj
   'webhook.delete': { changes: true },
   'webhook.test': { changes: false },
   'webhook_delivery.retry': { changes: true },
+  'storage.vacuum': { changes: false },
+  'storage.checkpoint': { changes: false },
+  'storage.backup': { changes: false },
 });
 
 export const FOLD_WINDOW_MS = 60_000;

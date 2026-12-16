@@ -28,6 +28,16 @@ behaviour itself is specified in docs/SCOPE.md. Reports and fixes are welcome (C
   past it.
 - Webhooks as a rule action are not built (docs/SCOPE.md §12).
 
+## Storage
+
+- No automatic downgrade from the four-file layout to the single file of earlier releases: the old file is kept
+  after the split, and going back means using it and losing later changes (docs/UPGRADING.md "Storage").
+- A rule-run row is written after the progress marker it reports, in another file: a crash between the two loses
+  that one view row (never re-applies an action). Rule runs of a deleted account are removed right after the
+  account; a crash between the two leaves them until they age out.
+- The split was measured on local disks only (0.1-0.55 s); network file systems are not tested and SQLite's WAL mode
+  does not support them in any case.
+
 ## Webhooks
 
 - The host allow list matches the URL's host name, not the address it resolves to: an allow-listed name whose DNS

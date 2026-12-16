@@ -10,6 +10,7 @@ import { ACCOUNT_ID_RE, MailError, type Config, type Deps } from '../../types.js
 import { asyncRoute, parseQuery, principalOf, q, requireRole } from '../http.js';
 import { buildOpenApi } from '../openapi.js';
 import { listAudit } from '../../store/audit.js';
+import { dbsOf } from '../../db.js';
 
 export function switches(config: Config): Record<string, boolean> {
   return {
@@ -31,7 +32,7 @@ export const auditQuery = z.strictObject({
 });
 
 export function registerStatusRoutes(router: Router, deps: Deps): void {
-  const { config, accounts, mail, engine, db } = deps;
+  const { config, accounts, mail, engine } = deps;
 
   router.get('/status', requireRole('read'), asyncRoute((_req, res) => {
     const p = principalOf(res);
@@ -76,7 +77,7 @@ export function registerStatusRoutes(router: Router, deps: Deps): void {
       throw new MailError('forbidden', 'This caller may not use this account.');
     }
     const limit = v.limit ?? 50;
-    const rows = listAudit(db, {
+    const rows = listAudit(dbsOf(deps).audit, {
       ...(p.accounts !== null ? { account_ids: p.accounts } : {}),
       limit,
       ...(v.before_id !== undefined ? { before_id: v.before_id } : {}),

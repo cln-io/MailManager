@@ -7,6 +7,7 @@ import { z } from 'zod';
 import { ToolError } from '../../mcp/errors.js';
 import { defineTool } from '../../mcp/registry.js';
 import { nextCall } from '../../mcp/reply.js';
+import { dbsOf } from '../../db.js';
 import { listAudit } from '../../store/audit.js';
 import { ACCOUNT_ID_RE } from '../../types.js';
 
@@ -38,7 +39,7 @@ export const listAuditLog = defineTool({
     if (allowed !== null && args.account !== undefined && !allowed.includes(args.account)) {
       throw new ToolError('forbidden', 'you may not use this account');
     }
-    const rows = listAudit(ctx.deps.db, {
+    const rows = listAudit(dbsOf(ctx.deps).audit, {
       ...(allowed !== null ? { account_ids: allowed } : {}),
       limit,
       ...(args.before_id !== undefined ? { before_id: args.before_id } : {}),

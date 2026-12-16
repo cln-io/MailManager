@@ -15,7 +15,9 @@ describe('rule routes', () => {
 
   beforeEach(() => {
     key = 'admin';
-    h.deps.db.exec('DELETE FROM rules; DELETE FROM rule_runs; DELETE FROM audit;');
+    h.deps.db.exec('DELETE FROM rules;');
+    h.deps.dbs!.history.exec('DELETE FROM rule_runs;');
+    h.deps.dbs!.audit.exec('DELETE FROM audit;');
   });
 
   async function call(method: 'GET' | 'POST' | 'PATCH' | 'DELETE', path: string, body?: unknown): Promise<{ status: number; json: any }> {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from '@jest/globals';
-import { SCHEMA_VERSION } from '../../src/db.js';
+import { DB_SCHEMAS } from '../../src/db.js';
 import { buildDiagnoseReport } from '../../src/diagnose/report.js';
 import { hostToken } from '../../src/diagnose/redact.js';
 import type { Deps } from '../../src/types.js';
@@ -39,7 +39,7 @@ describe('diagnose report', () => {
     const r = buildDiagnoseReport(makeDeps({ rules: [makeRule(), makeRule({ id: 2, enabled: false })] }), principal(), { env: {} });
     expect(r.accounts).toHaveLength(1);
     expect(r.accounts[0]).toMatchObject({ id: 'soc', host: hostToken(CANARY.host), credential: 'found', connected: true, rules: { total: 2, enabled: 1, live: 1 } });
-    expect(r.db).toMatchObject({ ok: true, writable: true, schema_version: SCHEMA_VERSION });
+    expect(r.db).toMatchObject({ ok: true, writable: true, schema_version: DB_SCHEMAS.config.version });
     expect(r.db.tables).toMatchObject({ accounts: 0, rules: 0, audit: 0 });
   });
 

@@ -268,7 +268,13 @@ export const DEFAULT_AUDIT_MIN_KEEP_HOURS = 24;
 export interface Config {
   port: number;
   logLevel: 'debug' | 'info' | 'warn' | 'error';
+  /** MAILMANAGER_DB_PATH: the single-file database of the first releases (split at boot) and the data directory's source. */
   dbPath: string;
+  /**
+   * The four database files (src/db.ts): MAILMANAGER_<NAME>_DB_PATH, default `<directory of MAILMANAGER_DB_PATH>/<name>.db`;
+   * all ':memory:' when MAILMANAGER_DB_PATH is ':memory:' (tests).
+   */
+  dbPaths: { config: string; history: string; audit: string; diag: string };
   /** MAILMANAGER_RETENTION_DAYS: rule_runs / audit rows older than this go; 0 = no age bound. */
   retentionDays: number;
   /** MAILMANAGER_AUDIT_MAX_ROWS: newest audit rows kept; 0 = no cap. */
@@ -279,6 +285,8 @@ export interface Config {
   auditHardMaxRows: number;
   /** MAILMANAGER_RULE_RUNS_MAX_ROWS: newest rule_runs rows kept; 0 = no cap. */
   ruleRunsMaxRows: number;
+  /** MAILMANAGER_LOG_HISTORY_*: the log lines kept in diag.db (maxLines 0 = no history) and the age bound of the IMAP traces. */
+  logHistory: { maxLines: number; days: number; maxBytes: number };
   /** MAILMANAGER_LOG_RING_SIZE: recent log lines kept for GET /diagnose/logs; 0 = off (1-99 count as 100). */
   logRingSize: number;
   /** MAILMANAGER_SOURCE_URL, else the package's repository URL: where users of the service get its source (AGPL-3.0 §13). */
@@ -926,7 +934,13 @@ export type Db = DatabaseSync;
 /** Built once in src/index.ts (and by the test harness); handed to routes, tools and the engine. */
 export interface Deps {
   config: Config;
+  /** config.db (accounts, rules, webhooks and their work state). */
   db: Db;
+  /**
+   * The four files (src/db.ts). Absent = every file is `db` (tests that open one connection with every table);
+   * read it through dbsOf(deps).
+   */
+  dbs?: Record<'config' | 'history' | 'audit' | 'diag', Db>;
   accounts: AccountStore;
   rules: RuleStore;
   audit: AuditLog;

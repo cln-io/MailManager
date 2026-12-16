@@ -1,6 +1,7 @@
 /**
- * The SQLite file is small and HARD-bounded (docs/SCOPE.md §9):
- *   - every table is either bounded by configuration or pruned by age + row cap (DDL guard below);
+ * The four SQLite files are small and HARD-bounded (docs/SCOPE.md §9):
+ *   - every table is either bounded by configuration or pruned by age + row cap (DDL guard below), and lives in
+ *     exactly the file src/db.ts names for it;
  *   - a stored row has a byte bound (worst-case rows through the stores);
  *   - filled to twice the caps and pruned, the tables hold exactly the caps and the file stays under the ceiling;
  *   - auto_vacuum INCREMENTAL on a new file, the one-time switch of an old file, space given back after a prune.
@@ -13,7 +14,9 @@ import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import {
   CAP_CHECK_EVERY, capTable, CONFIG_BOUNDED_TABLES, createCapGuard, DEFAULT_AUDIT_MAX_ROWS, defaultAuditHardMaxRows, DEFAULT_RULE_RUNS_MAX_ROWS, DEFAULT_WEBHOOK_DELIVERIES_MAX_ROWS,
-  MIGRATIONS, openDb, PRUNE_SCOPE, PRUNED_TABLES, pruneOld, resetAuditFloorBreach, WEBHOOK_OPEN_SQL, WEBHOOK_TERMINAL_SQL,
+  closeDatabases, DB_NAMES, DB_SCHEMAS, DB_TABLES, ERROR_GROUPS_MAX_ROWS, ERROR_SAMPLES_MAX_ROWS, IMAP_TRACE_EVENTS_MAX_ROWS, IMAP_TRACES_MAX_ROWS,
+  openDatabases, openDb, PROCESS_RUNS_MAX_ROWS, PRUNE_SCOPE, PRUNED_TABLES, pruneOld, resetAuditFloorBreach, WEBHOOK_OPEN_SQL, WEBHOOK_TERMINAL_SQL,
+  type PrunedTable,
 } from '../src/db.js';
 import { createRuleStore, RUN_MESSAGE_ID_MAX, RUN_SUBJECT_MAX } from '../src/rules/store.js';
 import { MAX_ACTIONS } from '../src/rules/schema.js';
@@ -29,6 +32,9 @@ afterAll(() => { rmSync(dir, { recursive: true, force: true }); });
 
 /** The default-cap ceiling stated in docs/SCOPE.md §9 (both tables at 5000 rows of full-length typical text). */
 const CEILING_BYTES = 5 * 1024 * 1024; // measured 4.03 MiB (2026-12-16) with every subject at the 200-char clip
+/** The same at the default caps, per file (docs/SCOPE.md §9). */
+const HISTORY_CEILING_BYTES = 3.5 * 1024 * 1024; // measured 2.55 MiB (2026-12-16)
+const AUDIT_CEILING_BYTES = 2.5 * 1024 * 1024; // measured 1.82 MiB (2026-12-16)
 /** Hard per-row bounds (payload bytes of every column), from the clips and the rule schema's limits. */
 const AUDIT_ROW_MAX_BYTES = 2 * 1024;
 const RULE_RUN_ROW_MAX_BYTES = 24 * 1024;
@@ -71,37 +77,81 @@ const rowBytes = (db: Db, table: string): number => {
 describe('DDL guard: no table grows unbounded', () => {
   it('every table in src/db.ts is bounded by configuration or covered by the prune', () => {
     const src = readFileSync(new URL('../src/db.ts', import.meta.url), 'utf8');
-    const ddl = [src, ...Object.values(MIGRATIONS)].join('\n');
+    const ddl = [src, ...DB_NAMES.flatMap(n => Object.values(DB_SCHEMAS[n].migrations))].join('\n');
     const created = new Set([...ddl.matchAll(/CREATE\s+(?:VIRTUAL\s+|TEMP(?:ORARY)?\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?["`[]?(\w+)/gi)].map(m => m[1].toLowerCase()));
     for (const m of ddl.matchAll(/ALTER\s+TABLE\s+\w+\s+RENAME\s+TO\s+(\w+)/gi)) created.add(m[1].toLowerCase());
     expect(created.size).toBeGreaterThan(0);
     const known = new Set<string>([...CONFIG_BOUNDED_TABLES, ...PRUNED_TABLES]);
     const unbounded = [...created].filter(t => !known.has(t));
     expect(unbounded).toEqual([]); // a new table: add a row cap to pruneOld (PRUNED_TABLES) or list it as bounded by configuration
-    // and the live schema agrees with the parse
-    const db = openDb(':memory:');
-    const live = (db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`).all() as Array<{ name: string }>).map(r => r.name);
-    expect(live.filter(t => !known.has(t))).toEqual([]);
-    db.close();
+    // and the live schema agrees with the parse: each file holds exactly its own tables (+ its schema record)
+    for (const n of DB_NAMES) {
+      const db = openDb(':memory:', n);
+      const live = (db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`).all() as Array<{ name: string }>).map(r => r.name);
+      expect(live.filter(t => !known.has(t))).toEqual([]);
+      expect(live.sort()).toEqual(['schema_versions', ...DB_TABLES[n]].sort());
+      db.close();
+    }
+    // a table lives in one file only (legacy_import: each file's own record of the split)
+    const homes = DB_NAMES.flatMap(n => DB_TABLES[n]).filter(t => t !== 'legacy_import');
+    expect(homes.length).toBe(new Set(homes).size);
   });
 
-  it('every pruned table is cut by age AND by its cap in pruneOld', () => {
+  it('pruneOld has a row cap for every pruned table', () => {
+    const src = readFileSync(new URL('../src/db.ts', import.meta.url), 'utf8');
+    const body = src.slice(src.indexOf('export function pruneOld('));
+    for (const t of PRUNED_TABLES) expect(body).toContain(`case '${t}':`);
+  });
+
+  /** One row of `table` dated `at` (its age column); parents of child rows are fresh (they must survive the age bound). */
+  function insertAged(db: Db, table: PrunedTable, at: string, i: number): void {
+    const now = new Date().toISOString();
+    switch (table) {
+      case 'rule_runs': db.prepare(`INSERT INTO rule_runs (at, rule_id, account_id, folder, uid, subject, outcome, actions) VALUES (?, 1, 'soc', 'INBOX', ?, 's', 'dry_run', '[]')`).run(at, i); break;
+      case 'audit': db.prepare(`INSERT INTO audit (at, actor, actor_sub, actor_kind, via, action, args_digest, outcome) VALUES (?, 'a', 'a', 'user', 'rest', 'x', 'd', 'ok')`).run(at); break;
+      case 'webhook_deliveries': insertDelivery(db, at); break;
+      case 'log_lines': db.prepare(`INSERT INTO log_lines (at, level, ch, msg, line, bytes) VALUES (?, 'warn', 'app', 'm', '{}', 2)`).run(at); break;
+      case 'error_groups': db.prepare(`INSERT INTO error_groups (fingerprint, level, ch, template, count, first_seen, last_seen) VALUES (?, 'error', 'app', 'm', 1, ?, ?)`).run(`fp-${at}-${i}`, at, at); break;
+      case 'error_samples': {
+        db.prepare(`INSERT INTO error_groups (fingerprint, level, ch, template, count, first_seen, last_seen) VALUES ('fp-live', 'error', 'app', 'm', 1, ?, ?) ON CONFLICT (fingerprint) DO NOTHING`).run(now, now);
+        db.prepare(`INSERT INTO error_samples (group_id, at, fields) VALUES ((SELECT id FROM error_groups WHERE fingerprint = 'fp-live'), ?, '{}')`).run(at);
+        break;
+      }
+      case 'imap_traces': db.prepare(`INSERT INTO imap_traces (account_id, started_at, expires_at, started_by) VALUES ('soc', ?, ?, 'k')`).run(at, at); break;
+      case 'imap_trace_events': {
+        db.prepare(`INSERT INTO imap_traces (id, account_id, started_at, expires_at, started_by) VALUES (999999, 'soc', ?, ?, 'k') ON CONFLICT (id) DO NOTHING`).run(now, now);
+        db.prepare(`INSERT INTO imap_trace_events (trace_id, at, account_id, op, status, ms) VALUES (999999, ?, 'soc', 'select', 'ok', 1)`).run(at);
+        break;
+      }
+      case 'process_runs': db.prepare(`INSERT INTO process_runs (started_at, version, state, last_seen_at) VALUES (?, 'v', 'ended', ?)`).run(at, at); break;
+    }
+  }
+
+  it('every pruned table is cut by age in pruneOld, in the file that holds it', () => {
+    const dbs = openDatabases({ config: ':memory:', history: ':memory:', audit: ':memory:', diag: ':memory:' });
+    seedAccount(dbs.config);
+    const old = '2020-01-01T00:00:00.000Z';
+    const at = (t: PrunedTable): Db => dbs[DB_NAMES.find(n => DB_TABLES[n].includes(t))!];
+    for (const t of PRUNED_TABLES) for (let i = 0; i < 3; i++) insertAged(at(t), t, old, i);
+    const res = pruneOld(dbs, { days: 30, auditMaxRows: 0, ruleRunsMaxRows: 0, webhookDeliveriesMaxRows: 0, auditMinKeepHours: 0, logHistory: { maxLines: 1000, days: 30, maxBytes: 0 } });
+    for (const t of PRUNED_TABLES) expect([t, res[t]]).toEqual([t, 3]);
+    closeDatabases(dbs);
+  });
+
+  it('the configurable caps cut in pruneOld; the fixed caps of the diagnostics tables are what capTable enforces', () => {
     const db = openDb(':memory:');
     seedAccount(db);
-    const old = '2020-01-01T00:00:00.000Z';
-    for (let i = 0; i < 3; i++) {
-      db.prepare(`INSERT INTO rule_runs (at, rule_id, account_id, folder, uid, subject, outcome, actions) VALUES (?, 1, 'soc', 'INBOX', ?, 's', 'dry_run', '[]')`).run(old, i);
-      db.prepare(`INSERT INTO audit (at, actor, actor_sub, actor_kind, via, action, args_digest, outcome) VALUES (?, 'a', 'a', 'user', 'rest', 'x', 'd', 'ok')`).run(old);
-      insertDelivery(db, old);
-    }
-    const res = pruneOld(db, { days: 30, auditMaxRows: 0, ruleRunsMaxRows: 0, webhookDeliveriesMaxRows: 0, auditMinKeepHours: 0 });
-    for (const t of PRUNED_TABLES) expect(res[t]).toBe(3);
     for (let i = 0; i < 5; i++) {
-      db.prepare(`INSERT INTO rule_runs (at, rule_id, account_id, folder, uid, subject, outcome, actions) VALUES (?, 1, 'soc', 'INBOX', ?, 's', 'dry_run', '[]')`).run(new Date().toISOString(), i);
-      db.prepare(`INSERT INTO audit (at, actor, actor_sub, actor_kind, via, action, args_digest, outcome) VALUES (?, 'a', 'a', 'user', 'rest', 'x', 'd', 'ok')`).run(new Date().toISOString());
-      insertDelivery(db, new Date().toISOString());
+      for (const t of ['rule_runs', 'audit', 'webhook_deliveries', 'log_lines'] as const) insertAged(db, t, new Date().toISOString(), i);
     }
-    expect(pruneOld(db, { days: 30, auditMaxRows: 2, ruleRunsMaxRows: 2, webhookDeliveriesMaxRows: 2, auditMinKeepHours: 0 })).toEqual({ rule_runs: 3, audit: 3, webhook_deliveries: 3 });
+    expect(pruneOld(db, { days: 30, auditMaxRows: 2, ruleRunsMaxRows: 2, webhookDeliveriesMaxRows: 2, auditMinKeepHours: 0, logHistory: { maxLines: 2, days: 30, maxBytes: 0 } }))
+      .toMatchObject({ rule_runs: 3, audit: 3, webhook_deliveries: 3, log_lines: 3 });
+    // log history off (0 lines): the table is emptied by the prune
+    expect(pruneOld(db, { days: 30, auditMaxRows: 0, ruleRunsMaxRows: 0, logHistory: { maxLines: 0, days: 30, maxBytes: 0 } }).log_lines).toBe(2);
+    // the byte cap keeps the newest lines whose bytes fit
+    for (let i = 0; i < 10; i++) db.prepare(`INSERT INTO log_lines (at, level, ch, msg, line, bytes) VALUES (?, 'warn', 'app', 'm', '{}', 100)`).run(new Date().toISOString());
+    expect(pruneOld(db, { days: 30, auditMaxRows: 0, ruleRunsMaxRows: 0, logHistory: { maxLines: 1000, days: 30, maxBytes: 350 } }).log_lines).toBe(7);
+    expect([ERROR_GROUPS_MAX_ROWS, ERROR_SAMPLES_MAX_ROWS, IMAP_TRACES_MAX_ROWS, IMAP_TRACE_EVENTS_MAX_ROWS, PROCESS_RUNS_MAX_ROWS].every(n => n > 0)).toBe(true);
     db.close();
   });
 
@@ -110,8 +160,8 @@ describe('DDL guard: no table grows unbounded', () => {
     expect(PRUNE_SCOPE.rule_runs.where).toBeNull();
     expect(PRUNE_SCOPE.audit.where).toBeNull();
     // the partial indexes of step 5 carry the same predicate text (so the prune's statements can use them)
-    expect(MIGRATIONS[5]).toContain(`WHERE ${WEBHOOK_TERMINAL_SQL};`);
-    expect(MIGRATIONS[5]).toContain(`WHERE ${WEBHOOK_OPEN_SQL};`);
+    expect(DB_SCHEMAS.config.migrations[1]).toContain(`WHERE ${WEBHOOK_TERMINAL_SQL};`);
+    expect(DB_SCHEMAS.config.migrations[1]).toContain(`WHERE ${WEBHOOK_OPEN_SQL};`);
     // every generic DELETE of the prune (`DELETE FROM ${table}`) appends the scope
     const src = readFileSync(new URL('../src/db.ts', import.meta.url), 'utf8');
     const generic = src.split('\n').filter(l => /DELETE FROM \$\{/.test(l));
@@ -197,10 +247,16 @@ function enclosingName(lines: string[], i: number): string {
 
 describe('guard: no decision reads a pruned table', () => {
   const READERS: Record<string, { n: number; why: string }> = {
-    'src/db.ts#MIGRATIONS': { n: 1, why: 'migration 4 carries the old applied markers over to rule_applied, once' },
+    'src/storage/legacy.ts#LEGACY_MIGRATIONS': { n: 1, why: 'legacy step 4 carries the old applied markers over to rule_applied, once, on the private copy of the split' },
+    'src/storage/split.ts#copyTable': { n: 1, why: 'the legacy split: copies every row of a legacy table once' },
+    'src/storage/split.ts#digestRows': { n: 1, why: 'the legacy split: count + checksum of the rows copied (verify)' },
+    'src/storage/split.ts#prepareStorage': { n: 2, why: 'the legacy split: "no target table holds rows yet" (refuse over a file in use) and the row count of a table the legacy file did not have' },
+    'src/db.ts#capLogBytes': { n: 1, why: 'the prune itself: the byte window of log_lines' },
     'src/db.ts#cutOffId': { n: 1, why: 'the prune itself: the cut-off id of a cap (within PRUNE_SCOPE)' },
     'src/db.ts#capTable': { n: 2, why: 'the prune itself: the id ranges (and rows inside the floor) it logs' },
-    'src/diagnose/report.ts#dbFacts': { n: 2, why: 'reporting: row counts and oldest_at' },
+    'src/diagnose/report.ts#fileFacts': { n: 1, why: 'reporting: row counts per file' },
+    'src/diagnose/report.ts#dbFacts': { n: 1, why: 'reporting: oldest_at' },
+    'src/storage/ops.ts#fileStorageFacts': { n: 3, why: 'reporting (GET /diagnose/storage): row count, oldest and newest row time per table' },
     'src/diagnose/report.ts#auditTopSubs': { n: 1, why: 'reporting: the top actor subs of the last hour in the db_cap_audit finding' },
     'src/rules/store.ts#listRuns': { n: 1, why: 'listing (REST / MCP / CLI / UI rule runs)' },
     'src/store/audit.ts#listAudit': { n: 1, why: 'listing (REST / MCP / CLI / UI audit)' },
@@ -398,46 +454,52 @@ describe('file size', () => {
   it('an existing auto_vacuum NONE file is switched once (VACUUM) and keeps its rows', () => {
     const path = join(dir, 'old.db');
     const old = new DatabaseSync(path);
-    old.exec(MIGRATIONS[1]);
-    old.exec(MIGRATIONS[2]);
-    old.exec('CREATE TABLE schema_version (version INTEGER NOT NULL); INSERT INTO schema_version (version) VALUES (2);');
+    old.exec(DB_SCHEMAS.audit.migrations[1]);
+    old.exec("CREATE TABLE schema_versions (file TEXT PRIMARY KEY, version INTEGER NOT NULL); INSERT INTO schema_versions (file, version) VALUES ('audit', 1);");
     old.prepare(`INSERT INTO audit (at, actor, actor_sub, actor_kind, via, action, args_digest, outcome) VALUES ('t', 'a', 'a', 'user', 'rest', 'x', 'd', 'ok')`).run();
     expect(pragma(old, 'auto_vacuum')).toBe(0);
     old.close();
-    const db = openDb(path);
+    const db = openDb(path, 'audit');
     expect(pragma(db, 'auto_vacuum')).toBe(2);
     expect(Number((db.prepare('SELECT COUNT(*) AS n FROM audit').get() as { n: number }).n)).toBe(1);
     db.close();
-    openDb(path).close(); // a second open does nothing more
+    openDb(path, 'audit').close(); // a second open does nothing more
   });
 
-  it('filled to twice the caps through the stores and pruned: rows = caps, file under the stated ceiling', () => {
-    const path = join(dir, 'fill.db');
-    const db = openDb(path);
-    seedAccount(db);
+  it('filled to twice the caps through the stores and pruned: rows = caps, history.db + audit.db under the stated ceiling', () => {
+    const paths = { config: join(dir, 'fill-config.db'), history: join(dir, 'fill-history.db'), audit: join(dir, 'fill-audit.db'), diag: join(dir, 'fill-diag.db') };
+    const dbs = openDatabases(paths);
+    seedAccount(dbs.config);
     // the cap alone (no floor): what the caps give; the floor's own bound is measured below
-    const audit = createAuditLog(db, Date.now, { minKeepHours: 0 });
-    const rules = createRuleStore(db);
+    const audit = createAuditLog(dbs.audit, Date.now, { minKeepHours: 0 });
+    const rules = createRuleStore(dbs.config, { history: dbs.history });
     const P: Principal = { kind: 'user', name: 'analyst.name@example.test', sub: '3f1c9a7e-5b2d-4e8f-9a6b-1c2d3e4f5a6b', role: 'write', groups: [], scopes: [], clientId: 'c', accounts: null };
     const subject = 'S'.repeat(RUN_SUBJECT_MAX); // every subject at the clip
     const actions: RuleAction[] = [{ type: 'add_flags', flags: ['\\Seen', 'Phishing-Reported'] }, { type: 'move', folder: 'Archive/Phishing/Reported/2026' }];
-    db.exec('BEGIN'); // speed only: the stores' inserts are the same statements
+    dbs.audit.exec('BEGIN'); // speed only: the stores' inserts are the same statements
+    dbs.history.exec('BEGIN');
     for (let i = 0; i < 2 * DEFAULT_AUDIT_MAX_ROWS; i++) audit.begin({ principal: P, via: 'rest', action: 'message.move', accountId: 'soc', args: { i } }).done('ok');
     for (let i = 0; i < 2 * DEFAULT_RULE_RUNS_MAX_ROWS; i++) {
       rules.recordRun({ rule_id: 1 + (i % 20), account_id: 'soc', folder: 'INBOX', uidvalidity: 1_700_000_000, uid: 100_000 + i,
         message_id: `<${i}.CAFE1234567890@mail.example.test>`, subject, outcome: 'applied', actions, code: null });
     }
-    db.exec('COMMIT');
-    const res = pruneOld(db, { days: 30, auditMaxRows: DEFAULT_AUDIT_MAX_ROWS, ruleRunsMaxRows: DEFAULT_RULE_RUNS_MAX_ROWS, auditMinKeepHours: 0 });
+    dbs.history.exec('COMMIT');
+    dbs.audit.exec('COMMIT');
+    const res = pruneOld(dbs, { days: 30, auditMaxRows: DEFAULT_AUDIT_MAX_ROWS, ruleRunsMaxRows: DEFAULT_RULE_RUNS_MAX_ROWS, auditMinKeepHours: 0 });
     expect(res.audit + res.rule_runs).toBeGreaterThanOrEqual(0); // the inline guard already did most of it
-    expect(Number((db.prepare('SELECT COUNT(*) AS n FROM audit').get() as { n: number }).n)).toBe(DEFAULT_AUDIT_MAX_ROWS);
-    expect(Number((db.prepare('SELECT COUNT(*) AS n FROM rule_runs').get() as { n: number }).n)).toBe(DEFAULT_RULE_RUNS_MAX_ROWS);
-    expect(pragma(db, 'freelist_count')).toBe(0); // incremental vacuum gave the space back
-    const bytes = fileBytes(db);
-    process.stdout.write(`db-size: ${bytes} bytes (${(bytes / 1_048_576).toFixed(2)} MiB) at the default caps; wal ${statSync(`${path}-wal`).size} bytes\n`);
-    expect(bytes).toBeLessThan(CEILING_BYTES);
-    expect(statSync(`${path}-wal`).size).toBe(0); // checkpoint(TRUNCATE) after the prune
-    db.close();
+    expect(Number((dbs.audit.prepare('SELECT COUNT(*) AS n FROM audit').get() as { n: number }).n)).toBe(DEFAULT_AUDIT_MAX_ROWS);
+    expect(Number((dbs.history.prepare('SELECT COUNT(*) AS n FROM rule_runs').get() as { n: number }).n)).toBe(DEFAULT_RULE_RUNS_MAX_ROWS);
+    const sizes: Record<string, number> = {};
+    for (const n of DB_NAMES) {
+      expect(pragma(dbs[n], 'freelist_count')).toBe(0); // incremental vacuum gave the space back
+      expect(statSync(`${paths[n]}-wal`).size).toBe(0); // checkpoint(TRUNCATE) after the prune
+      sizes[n] = fileBytes(dbs[n]);
+    }
+    process.stdout.write(`db-size: at the default caps ${DB_NAMES.map(n => `${n}.db ${sizes[n]} bytes (${(sizes[n] / 1_048_576).toFixed(2)} MiB)`).join(', ')}\n`);
+    expect(sizes.history + sizes.audit).toBeLessThan(CEILING_BYTES);
+    expect(sizes.history).toBeLessThan(HISTORY_CEILING_BYTES);
+    expect(sizes.audit).toBeLessThan(AUDIT_CEILING_BYTES);
+    closeDatabases(dbs);
   });
 });
 

@@ -1,15 +1,16 @@
 /**
- * Entry point (docs/SCOPE.md §14): readConfig → openDb → stores → MailService (imapBackendFactory) → rule
+ * Entry point (docs/SCOPE.md §14): readConfig → openStorage (the four files; the legacy split) → stores → MailService (imapBackendFactory) → rule
  * engine when enabled → createApp → listen → engine.start().
  *
  * A configuration with errors does not stop the process: /healthz answers, /api (and /mcp) answer 503, and one
- * startup line names every problem. A database that cannot be opened is such a problem too: the process runs on
- * an in-memory database so that /healthz and the 503 still answer.
+ * startup line names every problem. Storage that cannot be opened (or a legacy split that does not verify) is such a
+ * problem too: the process runs on empty in-memory databases so that /healthz and the 503 still answer.
  */
 import { installLogRing } from './diagnose/ring.js';
 import { configSources, readConfig } from './config.js';
 import { log, setLogLevel } from './log.js';
-import { openDb, pruneOld } from './db.js';
+import { closeDatabases } from './db.js';
+import { openStorage, pruneAll } from './storage/boot.js';
 import { buildInfo } from './build-info.js';
 import { createAccountStore } from './store/accounts.js';
 import { createAuditLog } from './store/audit.js';
@@ -19,7 +20,7 @@ import { createMailService } from './mail/service.js';
 import { imapBackendFactory } from './mail/imap/index.js';
 import { createApp } from './app.js';
 import { createWebhookRuntime } from './webhooks/index.js';
-import type { Db, Deps, RuleEngine } from './types.js';
+import type { Deps, RuleEngine } from './types.js';
 
 const config = readConfig(process.env);
 // before any startup line, so GET /diagnose/logs shows them (readConfig itself logs nothing)
@@ -30,35 +31,22 @@ if (config.errors.length) log.app.error('configuration has errors: /api and /mcp
 if (config.mcp.enabled && config.mcpErrors.length) log.app.error('MCP configuration has errors: /mcp answers 503', { problems: config.mcpErrors });
 if (config.ui.enabled && config.uiErrors.length) log.app.error('UI configuration has errors: /ui answers 503', { problems: config.uiErrors });
 
-let db: Db;
-try {
-  db = openDb(config.dbPath);
-} catch (e) {
-  config.errors.push(`database ${config.dbPath === ':memory:' ? ':memory:' : 'file'} cannot be opened (${e instanceof Error ? e.name : 'error'})`);
-  log.app.error('database cannot be opened: running on an in-memory database, /api answers 503', { error: e instanceof Error ? e.name : 'error' });
-  db = openDb(':memory:');
-}
-// the two log tables: age bound + row caps (docs/SCOPE.md §9); the stores also cap their own table every 500 inserts
-const pruneBounds = { days: config.retentionDays, auditMaxRows: config.auditMaxRows, auditMinKeepHours: config.auditMinKeepHours, auditHardMaxRows: config.auditHardMaxRows, ruleRunsMaxRows: config.ruleRunsMaxRows, webhookDeliveriesMaxRows: config.webhooks.deliveriesMaxRows };
-function prune(): void {
-  try {
-    const n = pruneOld(db, pruneBounds);
-    if (n.rule_runs + n.audit + n.webhook_deliveries) log.db.info('old rows pruned', { rule_runs: n.rule_runs, audit: n.audit, webhook_deliveries: n.webhook_deliveries });
-  } catch (e) {
-    log.db.error('prune failed', { error: e instanceof Error ? e.name : 'error' });
-  }
-}
+// the four files (src/db.ts); a legacy single file is split first (src/storage/split.ts, docs/UPGRADING.md)
+const { dbs } = openStorage(config);
+const db = dbs.config;
+// every log table: age bound + row caps (docs/SCOPE.md §9); the stores also cap their own table every 500 inserts
+const prune = (): void => { pruneAll(dbs, config); };
 prune();
 
-const accounts = createAccountStore(db);
-const audit = createAuditLog(db, Date.now, { maxRows: config.auditMaxRows, minKeepHours: config.auditMinKeepHours, hardMaxRows: config.auditHardMaxRows });
-const rules = createRuleStore(db, { maxRuns: config.ruleRunsMaxRows });
+const accounts = createAccountStore(db, undefined, { history: dbs.history });
+const audit = createAuditLog(dbs.audit, Date.now, { maxRows: config.auditMaxRows, minKeepHours: config.auditMinKeepHours, hardMaxRows: config.auditHardMaxRows });
+const rules = createRuleStore(db, { maxRuns: config.ruleRunsMaxRows, history: dbs.history });
 const mail = createMailService({ config, accounts, audit, factory: imapBackendFactory });
 const engine: RuleEngine | null = config.rules.enabled && !config.errors.length ? createRuleEngine({ config, accounts, rules, mail }) : null;
 // webhooks: store + sender always (REST + explicit test); watcher + outbox loop only with MAILMANAGER_WEBHOOKS_ENABLED
 const webhooks = createWebhookRuntime({ config, db, accounts, mail });
 if (config.errors.length) webhooks.watcher = null;
-const deps: Deps = { config, db, accounts, rules, audit, mail, engine, webhooks };
+const deps: Deps = { config, db, dbs, accounts, rules, audit, mail, engine, webhooks };
 const { app, close } = createApp(deps);
 
 const sources = configSources.get(config);
@@ -72,7 +60,7 @@ const server = app.listen(config.port, () => {
     pgp_enabled: config.mail.pgp.enabled, pgp_keys_source: sources?.pgpKeys ?? 'unset',
     oidc: config.auth.oidcConfigured, api_keys: config.auth.apiKeys.length,
     api_keys_source: sources?.apiKeys ?? 'unset', imap_credentials_source: sources?.imapCredentials ?? 'unset',
-    accounts: accounts.list().length, db: config.dbPath === ':memory:' ? 'memory' : 'file',
+    accounts: accounts.list().length, db: config.dbPath === ':memory:' ? 'memory' : 'files',
   });
   engine?.start();
   if (webhooks.watcher) {
@@ -113,7 +101,7 @@ function shutdown(signal: string): void {
       } catch (e) {
         log.app.error('shutdown step failed', { error: e instanceof Error ? e.name : 'error' });
       }
-      try { db.close(); } catch { /* already closed */ }
+      closeDatabases(dbs);
       process.exit(0);
     })();
   });

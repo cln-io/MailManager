@@ -27,7 +27,8 @@ import type express from 'express';
 import type { JWTPayload } from 'jose';
 import { createApp } from '../../src/app.js';
 import { readConfig } from '../../src/config.js';
-import { openDb } from '../../src/db.js';
+import { join } from 'node:path';
+import { closeDatabases, memoryDatabases, openDatabases } from '../../src/db.js';
 import { createAccountStore } from '../../src/store/accounts.js';
 import { createAuditLog } from '../../src/store/audit.js';
 import { createRuleStore } from '../../src/rules/store.js';
@@ -116,6 +117,8 @@ export interface HarnessOptions {
   now?: () => number;
   /** MCP tool set override (with MAILMANAGER_MCP_ENABLED=true). */
   mcp?: { tools?: readonly AnyTool[] };
+  /** Data directory: the four database files on disk there (default: four in-memory files). */
+  dataDir?: string;
   /** Web UI on (MAILMANAGER_UI_ENABLED=true, MAILMANAGER_UI_PROXY_SECRET=UI_PROXY_SECRET); `env` still wins. */
   ui?: boolean;
   /** Mailbox backend (default: the fake's factory). The integration suite passes the real imapBackendFactory. */
@@ -148,30 +151,33 @@ export interface Harness {
 export async function startHarness(opts: HarnessOptions = {}): Promise<Harness> {
   const keys = await startJwks();
   const uiEnv = opts.ui ? { MAILMANAGER_UI_ENABLED: 'true', MAILMANAGER_UI_PROXY_SECRET: UI_PROXY_SECRET } : {};
-  const config = readConfig(testEnv(keys, { ...uiEnv, ...(opts.env ?? {}) }));
-  const db = openDb(':memory:');
-  const accounts = createAccountStore(db);
+  const dirEnv = opts.dataDir ? { MAILMANAGER_DB_PATH: join(opts.dataDir, 'mailmanager.db') } : {};
+  const config = readConfig(testEnv(keys, { ...uiEnv, ...dirEnv, ...(opts.env ?? {}) }));
+  // the production layout: four separate files (in memory unless a data directory is given)
+  const dbs = opts.dataDir ? openDatabases(config.dbPaths) : memoryDatabases();
+  const db = dbs.config;
+  const accounts = createAccountStore(db, undefined, { history: dbs.history });
   try {
     for (const a of opts.accounts ?? SEED_ACCOUNTS) accounts.create(a);
   } catch (e) {
     // A refused account must not leave the JWKS server open (Jest would never exit).
-    db.close();
+    closeDatabases(dbs);
     await keys.close();
     throw e;
   }
-  const audit = createAuditLog(db, opts.now);
-  const rules = createRuleStore(db);
+  const audit = createAuditLog(dbs.audit, opts.now);
+  const rules = createRuleStore(db, { history: dbs.history });
   const fake = createFakeMail();
   const mail = createMailService({ config, accounts, audit, factory: opts.factory ?? fake.factory });
   const engine = config.rules.enabled ? createRuleEngine({ config, accounts, rules, mail }) : null;
   const webhooks = createWebhookRuntime({ config, db, accounts, mail }, opts.webhooks);
-  const deps: Deps = { config, db, accounts, rules, audit, mail, engine, webhooks };
+  const deps: Deps = { config, db, dbs, accounts, rules, audit, mail, engine, webhooks };
   let built: ReturnType<typeof createApp>;
   try {
     built = createApp(deps, { ...(opts.now ? { now: opts.now } : {}), ...(opts.mcp ? { mcp: opts.mcp } : {}) });
   } catch (e) {
     await mail.close();
-    db.close();
+    closeDatabases(dbs);
     await keys.close();
     throw e;
   }
@@ -191,7 +197,7 @@ export async function startHarness(opts: HarnessOptions = {}): Promise<Harness> 
       await webhooks.sender.stop();
       await built.close();
       await mail.close();
-      db.close();
+      closeDatabases(dbs);
       await keys.close();
     },
   };

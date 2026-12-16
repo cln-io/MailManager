@@ -584,6 +584,10 @@ docs/DIAGNOSE.md.
 | `POST /api/v1/diagnose/accounts/:id/test` | admin (account in its list) | the staged connection test above (`stages` included) plus `account`; capabilities pass an allow list |
 | `GET /api/v1/diagnose/logs` | admin, unrestricted | recent log lines from memory: `level`, `ch`, `since`, `after` (sequence number), `limit` (1–1000, default 200); reply `{ ring, lines, last_seq, truncated }` (ring size `MAILMANAGER_LOG_RING_SIZE`, default 2000) |
 | `GET /api/v1/diagnose/whoami` | any authenticated caller | how this caller was authenticated: kind, role, groups, scopes, which rule gave the role |
+| `GET /api/v1/diagnose/storage` | admin, unrestricted | per database file: basename, schema version, pages, free pages, file / WAL bytes, rows, oldest / newest row and cap use of pruned tables, backups, last prune, `quick_check` (`?quick_check=false` skips it), findings (docs/DIAGNOSE.md) |
+| `POST /api/v1/diagnose/storage/:db/vacuum` | admin, unrestricted, audited | `VACUUM` of `config` / `history` / `audit` / `diag`; reply `{ db, ms, bytes_before, bytes_after }`; `409 conflict` while busy |
+| `POST /api/v1/diagnose/storage/:db/checkpoint` | admin, unrestricted, audited | `wal_checkpoint(TRUNCATE)`; reply `{ db, ms, busy, log_frames, checkpointed }`; `409` while busy |
+| `POST /api/v1/diagnose/storage/:db/backup` | admin, unrestricted, audited | `VACUUM INTO <db>.backup-<UTC>.db` in the data directory; reply `{ db, file, bytes, ms }`; `409` while busy, in memory, or at five backups |
 
 ---
 

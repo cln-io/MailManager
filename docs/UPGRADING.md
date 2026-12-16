@@ -1,4 +1,78 @@
-# Upgrading: Node, npm packages, actions, base image
+# Upgrading
+
+Two kinds of upgrade: [the stored data](#storage-one-file--four) when a release changes how it is stored, and
+[the toolchain](#toolchain-node-npm-packages-actions-base-image) (Node, npm packages, actions, base image).
+
+## Storage: one file → four
+
+Earlier releases kept everything in ONE SQLite file, `MAILMANAGER_DB_PATH` (default `/data/mailmanager.db`). This
+release keeps four files in the same directory (docs/SCOPE.md §9 says what is in each and why):
+
+| File | Holds |
+|------|-------|
+| `config.db` | accounts, rules, webhooks and their work state (cursors, progress markers, the webhook outbox) — back this up |
+| `history.db` | what rules did (`rule_runs`) |
+| `audit.db` | the audit table |
+| `diag.db` | log history, error log, IMAP traces, process runs — disposable |
+
+**Nothing to do.** At the first start the old file is copied into the four files and kept. Needs: the data volume
+writable by the container user (it already is — the old file is there) and about twice the old file's size free.
+`MAILMANAGER_DB_PATH` keeps its meaning (the old file, and its directory is where the new files go); set
+`MAILMANAGER_CONFIG_DB_PATH` / `_HISTORY_` / `_AUDIT_` / `_DIAG_DB_PATH` only to put a file elsewhere.
+
+What the first start logs (channel `db`):
+```
+legacy database split into config.db, history.db, audit.db and diag.db   {from_schema, rows:{accounts:…,audit:…}, ms, kept_as}
+database opened {db:"config", file:"config.db", schema:1, state:"migrated"}   (one line per file)
+legacy database kept: delete it when satisfied with the upgrade   {file:"mailmanager.db.migrated-YYYYMMDD", bytes}
+```
+How long: one pass over the rows plus a checksum pass on each side. Measured on an SSD: 0.1 s with 5 000 audit and
+5 000 rule-run rows (the default caps), 0.55 s with `audit` at its 50 000-row hard ceiling; slow or network disks
+take longer.
+`/healthz` answers only once storage is ready.
+
+How it is made safe:
+- the old file is opened read-only after its WAL is checkpointed (its rows do not change; an older schema is
+  brought up to date on a temporary copy, never in place);
+- each table is copied in one transaction together with a marker (row count + checksum); a kill or crash at any
+  point resumes at the next start without copying anything twice;
+- everything is counted and checksummed again before the split is recorded as complete, and only then is the old
+  file renamed to `mailmanager.db.migrated-<YYYYMMDD>` (with its `-wal` / `-shm`, if any). It is never deleted.
+
+If it fails, nothing is renamed or changed: the service starts in the `config error` state (`/api` answers 503 with
+`not_configured`, `/healthz` still answers), on empty in-memory databases, and the startup line and
+`GET /api/v1/diagnose` (finding `storage_split_failed`) name the code:
+
+| Code | Meaning | Do |
+|------|---------|----|
+| `no_space` | less than 2 × the old file + 16 MiB free | free space on the data volume, restart |
+| `path_conflict` | a `*_DB_PATH` names the old file or another file twice | give every file its own path |
+| `not_legacy` / `legacy_unreadable` | `MAILMANAGER_DB_PATH` is not a MailManager database / cannot be read | check the volume and the path |
+| `legacy_too_new` | the old file has a newer schema than this build | run the newer build |
+| `copy_failed` / `verify_failed` | a copy did not complete / does not match | restart (it resumes); if it repeats, keep the files and report it |
+| `both_layouts` | the old file AND new files holding data | move one layout aside (see below) |
+| `legacy_changed` | the old file was put back after the split and differs from what was copied | move one layout aside (see below) |
+| `open_failed` | a new file cannot be created or opened | check permissions of the data directory |
+
+Once satisfied, delete `mailmanager.db.migrated-<date>` from the volume: `GET /api/v1/diagnose` reports it
+(`storage_legacy_kept`, with its size) until you do.
+
+**There is no automatic downgrade.** To go back to an earlier release:
+1. stop the service;
+2. move `config.db`, `history.db`, `audit.db`, `diag.db` (and their `-wal` / `-shm`) aside;
+3. rename `mailmanager.db.migrated-<date>` back to `mailmanager.db`;
+4. start the earlier release.
+Changes made since the upgrade (accounts, rules, webhooks, cursors) are not in the old file. Starting this release
+again later with both the old file and the moved-aside files back in place is refused (`both_layouts`): keep one
+layout. With only the old file back it is split again.
+
+**Backup and restore.** While running: `POST /api/v1/diagnose/storage/config/backup` writes a consistent copy
+`config.backup-<UTC>.db` next to the file (`VACUUM INTO`; at most five kept, then 409 — delete old ones). Offline
+(service stopped): copy `config.db` (no `-wal` remains after a clean stop). To restore: stop, put the copy in place
+as `config.db`, remove its `-wal` / `-shm`, start. `history.db`, `audit.db` and `diag.db` may be left out of a backup
+or deleted while stopped; they are recreated empty.
+
+# Toolchain: Node, npm packages, actions, base image
 
 State on 2026-12-16: Node **26.15.0** (the 26 line is the current LTS, "Lithium"; Node 27 exists only as an alpha),
 every npm package on its latest release except the ones under [Held back](#held-back), `npm audit` 0

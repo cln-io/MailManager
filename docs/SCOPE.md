@@ -211,10 +211,44 @@ per request, OAuth access token only, per-caller rate limit, `confirm: true` on 
 Env: `MAILMANAGER_MCP_ENABLE_<GROUP>`, `MAILMANAGER_MCP_SCOPE_<GROUP>`, `MAILMANAGER_MCP_USER_GROUP_<GROUP>`.
 An MCP caller's role is derived exactly as for REST; a tool of a `manage` group also needs role `write`.
 
-## 9. Storage (SQLite, `MAILMANAGER_DB_PATH`, default `/data/mailmanager.db`)
+## 9. Storage (four SQLite files in the data directory)
 
-Tables (`src/db.ts`, numbered migrations): `accounts`, `rules`, `rule_cursors`, `rule_applied`, `rule_runs`,
-`audit`, `webhooks`, `webhook_cursors`, `webhook_deliveries` (+ `schema_version`).
+The data directory is the directory of `MAILMANAGER_DB_PATH` (default `/data/mailmanager.db`, so `/data`). Each file
+has its own path variable (default `<data dir>/<name>.db`), its own schema version and numbered migrations
+(`DB_SCHEMAS` in `src/db.ts`, recorded in its `schema_versions` table), WAL mode and the pragmas below, its own prune
+and caps, and its own line in the startup log, the diagnose report and `GET /api/v1/diagnose/storage`:
+
+| File | Variable | Tables | Back up? |
+|------|----------|--------|----------|
+| `config.db` | `MAILMANAGER_CONFIG_DB_PATH` | `accounts`, `rules`, `rule_cursors`, `rule_applied`, `webhooks`, `webhook_cursors`, `webhook_deliveries`, `settings` | yes: the configuration and the work state |
+| `history.db` | `MAILMANAGER_HISTORY_DB_PATH` | `rule_runs` | optional (a view) |
+| `audit.db` | `MAILMANAGER_AUDIT_DB_PATH` | `audit` | optional (the `audit` log channel is the record) |
+| `diag.db` | `MAILMANAGER_DIAG_DB_PATH` | `log_lines`, `error_groups`, `error_samples`, `imap_traces`, `imap_trace_events`, `process_runs`, `diag_state` | no: delete it while stopped to start afresh |
+
+(each file also has `legacy_import`, its record of the one-time split below.)
+
+**Why this split.** SQLite has no atomic commit across files, so tables written in ONE transaction, or read together
+in a decision, share a file. Deleting an account removes its rules, cursors, progress markers, webhooks and their
+outbox rows in one transaction; changing a rule's actions clears its progress markers; moving a cursor clears the
+markers it passes; a batch of webhook arrivals writes outbox rows and the cursor together; a delivery result updates
+the outbox row and the webhook's health. All of that is `config.db`. `rule_runs` is a view written after the
+progress marker it reports (the marker commits first, the run row after it: a crash in between may lose one view row,
+never re-apply an action); deleting an account removes its run rows right after the config transaction. `audit` is
+written alone and read only for listing. `diag.db` holds troubleshooting data only; losing it loses no state.
+Deleting `diag.db` or `audit.db` (with their `-wal` / `-shm`) while the service is stopped is safe: they are created
+empty at the next start (tested).
+
+**The single-file database of earlier releases** (`MAILMANAGER_DB_PATH` itself, schema 1-5, `src/storage/legacy.ts`
+holds its frozen steps) is split at the first start (`src/storage/split.ts`; operator steps in docs/UPGRADING.md):
+free space check (2 × its size + 16 MiB), its WAL checkpointed and the file opened read-only (an older schema is
+brought to step 5 on a private copy), every table copied in ONE transaction of its target file with a marker row
+(rows + sha256 of the rows), everything verified again (count + checksum, a table that does not match is copied once
+more), a completion record in `config.db`, and only then the file renamed to `<name>.migrated-<YYYYMMDD>` — kept,
+never deleted; the diagnose report shows it with its size (`storage_legacy_kept`). A kill at any step resumes at the
+next start without duplicates (tested at every step and inside every copy transaction). A failure leaves the legacy
+file unchanged and starts the service in the `config error` state (`/api` 503, `/healthz` answers) on empty
+in-memory files. A legacy file found again after a completed split is renamed again when it is unchanged, refused
+(`legacy_changed`) when it differs; both layouts holding data is refused (`both_layouts`). There is no downgrade.
 
 **It is a small, hard-bounded log, not a cache of mail.** No mail is ever written to it — no body, no header
 block, no attachment, no address list — so nothing can be re-fetched from it; the mailbox stays the only copy.
@@ -224,7 +258,8 @@ arguments, never the arguments (actor names clipped to 200).
 
 Two kinds of table:
 - **Bounded by configuration**: `accounts`, `rules`, `rule_cursors`, `rule_applied`, `webhooks` (at most 50 per
-  account), `webhook_cursors`, `schema_version` — a few rows per account / rule / webhook. `rule_applied` (the
+  account), `webhook_cursors`, `settings`, `diag_state`, `legacy_import`, `schema_versions` — a few rows per
+  account / rule / webhook / file. `rule_applied` (the
   engine's progress markers, §7) holds rows only for messages at or above their folder's cursor and loses them when
   the cursor passes; since the cursor moves after every handled message, at rest it holds at most the rules of each
   folder for the one message a poll stopped at (never more than `MAILMANAGER_RULES_MAX_PER_POLL` × rules).
@@ -233,6 +268,10 @@ Two kinds of table:
   5000 each; 0 = off). `pruneOld` (src/db.ts) runs at start and daily; the stores also run the cap prune of their
   own table every 500 inserts, so a burst cannot outrun the timer. `tests/db-size.test.ts` fails on a new table
   in neither list.
+- **Troubleshooting data** in `diag.db`, all pruned by age and row cap in the same `pruneOld`: `log_lines`
+  (`MAILMANAGER_LOG_HISTORY_MAX_LINES` default 20 000, `_DAYS` default 7, `_MAX_BYTES` default 16 MiB of stored
+  lines; `0` lines = no history), `error_groups` (500), `error_samples` (5 per group, 2 500), `imap_traces` (200)
+  and `imap_trace_events` (20 000) aged by the log-history days, `process_runs` (200) aged by the retention days.
 - **The webhook outbox** `webhook_deliveries` is two things in one table, bounded separately:
   - its TERMINAL rows (`delivered`, `failed`) are a bounded log of the same kind: age (`MAILMANAGER_RETENTION_DAYS`,
     measured from when the row became terminal, `updated_at`) AND `MAILMANAGER_WEBHOOK_DELIVERIES_MAX_ROWS` (default
@@ -273,9 +312,11 @@ Space is given back: a new file is created with `auto_vacuum = INCREMENTAL` (an 
 switched once by a `VACUUM` at start, only while it is under 64 MiB); each prune runs `PRAGMA incremental_vacuum`
 and `PRAGMA wal_checkpoint(TRUNCATE)`; WAL mode with `journal_size_limit` 4 MiB.
 
-**Size with the defaults, when the caps hold: the database stays under ~5 MiB** (measured 4.42 MiB with both
-tables at 5000 rows and every subject at the 200-character clip; typical rows are smaller), plus a `-wal` file that
-is truncated after each prune and normally stays under 4 MiB. A theoretical worst case — every run row at the rule
+**Size with the defaults, when the caps hold** (measured 2026-12-16, `tests/db-size.test.ts`, both log tables at
+5000 rows and every subject at the 200-character clip; typical rows are smaller): `history.db` 2.55 MiB (asserted
+< 3.5 MiB), `audit.db` 1.82 MiB (asserted < 2.5 MiB), together under 5 MiB; `config.db` a few hundred KiB plus the
+webhook outbox below; `diag.db` empty 0.11 MiB. Each file has a `-wal` file that is truncated after each prune and
+normally stays under 4 MiB. A theoretical worst case — every run row at the rule
 schema's maximum (10 copy actions with 500-character folders, ~21 KiB a row) — is bounded by the caps too (~110 MiB
 at 5000 rows); lower `MAILMANAGER_RULE_RUNS_MAX_ROWS` if rules with such actions fire constantly.
 
@@ -304,7 +345,7 @@ long folder names.
   - per caller over 24 h at most R × 1 440 rows (REST default 300/min → 432 000; MCP 120/min → 172 800) — which
     the hard ceiling cuts to 50 000, with the error line and the finding when that cuts inside the floor.
 
-The diagnose report shows rows, caps, the floor, retention, file and WAL bytes, and the top actor `sub`s of the last
+The diagnose report shows rows, caps, the floor, retention, file and WAL bytes per file, and the top actor `sub`s of the last
 hour; it raises `db_audit_floor_breached` (error) when the hard ceiling dropped rows inside the floor, warns `db_cap_audit` when the floor is holding audit rows above the cap (with no floor: when the cap cuts
 into the last 24 hours) and `db_cap_rule_runs` when the rule_runs cap cuts into the last 24 hours.
 
@@ -340,7 +381,9 @@ Every variable is one row of `src/env-vars.ts` (the table `.env.example` and REA
 Secrets (`MAILMANAGER_API_KEYS`, `MAILMANAGER_IMAP_CREDENTIALS`): a value starting with `/` is a file; unset =
 the file of the same name in `SECRETS_DIR` (default `/run/secrets`).
 
-Core: `PORT`, `LOG_LEVEL`, `MAILMANAGER_DB_PATH`, `MAILMANAGER_RETENTION_DAYS`, `MAILMANAGER_AUDIT_MAX_ROWS`,
+Core: `PORT`, `LOG_LEVEL`, `MAILMANAGER_DB_PATH` (legacy file + data directory), `MAILMANAGER_CONFIG_DB_PATH`,
+`MAILMANAGER_HISTORY_DB_PATH`, `MAILMANAGER_AUDIT_DB_PATH`, `MAILMANAGER_DIAG_DB_PATH`, `MAILMANAGER_LOG_HISTORY_MAX_LINES`,
+`MAILMANAGER_LOG_HISTORY_DAYS`, `MAILMANAGER_LOG_HISTORY_MAX_BYTES`, `MAILMANAGER_RETENTION_DAYS`, `MAILMANAGER_AUDIT_MAX_ROWS`,
 `MAILMANAGER_AUDIT_MIN_KEEP_HOURS`, `MAILMANAGER_AUDIT_HARD_MAX_ROWS`, `MAILMANAGER_RULE_RUNS_MAX_ROWS`.
 Auth: `MAILMANAGER_OIDC_ISSUER`, `MAILMANAGER_OIDC_JWKS_URL`, `MAILMANAGER_OIDC_AUDIENCE`,
 `MAILMANAGER_OIDC_ALLOWED_ALGS` (RS256,ES256), `MAILMANAGER_OIDC_CLOCK_SKEW_SEC`, `MAILMANAGER_OIDC_REQUIRED_SCOPE`,
@@ -389,7 +432,7 @@ operation (one process owns the SQLite file and the connections).
 | `ENV_VARS` (the env table) | `src/env-vars.ts` |
 | `createTokenVerifier(cfg: OidcCheck, opts?)` → `{ verify(token): Promise<VerifiedToken> }`, `TokenError`, `principalFromClaims(claims, auth: AuthConfig): Principal \| null`, `matchApiKey(bearer, auth): Principal \| null` | `src/auth/token.ts`, `src/auth/principal.ts` |
 | `RateLimiter` | `src/auth/rate-limit.ts` |
-| `createAccountStore(db): AccountStore`, `createAuditLog(db, now?, { maxRows? }): AuditLog` | `src/store/accounts.ts`, `src/store/audit.ts` |
+| `createAccountStore(configDb, now?, { history? }): AccountStore`, `createAuditLog(auditDb, now?, { maxRows? }): AuditLog` | `src/store/accounts.ts`, `src/store/audit.ts` |
 | `createApp(deps: Deps, opts?: AppOptions): { app, close }` | `src/app.ts` |
 | `requireRole(role): RequestHandler`, `principalOf(res): Principal`, `sendError(res, e)`, `asyncRoute(fn)` | `src/api/http.ts` |
 | `startHarness(opts?)` → `{ url, deps, fake, tokenFor(role \| claims), apiKey, close }` | `tests/helpers/app.ts` |
@@ -397,16 +440,17 @@ operation (one process owns the SQLite file and the connections).
 | `imapBackendFactory: MailBackendFactory` | `src/mail/imap/index.ts` |
 | `encodeMessageId(ref)`, `decodeMessageId(id): MessageRef` (throws `invalid_argument`) | `src/mail/message-id.ts` |
 | `createFakeMail()` → `{ factory: MailBackendFactory, addFolder(accountId, path), addMessage(accountId, folder, { from, to?, cc?, subject, text?, html?, headers?, attachments?, flags?, date? }): MessageRef, messages(accountId, folder), failNext(accountId, code), bumpUidValidity(accountId, folder) }` | `tests/helpers/fake-mail.ts` |
-| `createRuleStore(db, { maxRuns? }): RuleStore`, `createRuleEngine({ config, accounts, rules, mail }): RuleEngine`, `registerRuleRoutes(router, deps)`, `evaluateRule(rule, message, now)` | `src/rules/store.ts`, `engine.ts`, `routes.ts`, `matcher.ts` |
+| `createRuleStore(configDb, { maxRuns?, history? }): RuleStore`, `createRuleEngine({ config, accounts, rules, mail }): RuleEngine`, `registerRuleRoutes(router, deps)`, `evaluateRule(rule, message, now)` | `src/rules/store.ts`, `engine.ts`, `routes.ts`, `matcher.ts` |
 | `registerMcp(app, deps, opts?): { active, close }`, `stripIdentityHeaders` | `src/mcp/endpoint.ts` |
 | `TOOL_GROUPS`, `GROUP_NAMES` | `src/groups.ts` |
-| `openDb(path): Db`, `pruneOld(db, { days, auditMaxRows, ruleRunsMaxRows }): { rule_runs, audit }` | `src/db.ts` |
+| `openDb(path, name): Db`, `openDatabases(paths): Databases`, `dbsOf(deps): Databases`, `pruneOld(databases, { days, auditMaxRows, ruleRunsMaxRows, logHistory? }): rows per pruned table` | `src/db.ts` |
+| `openStorage(config): { dbs, status }` (the legacy split, the startup lines), `pruneAll(dbs, config)`; `storageReport(deps)`, `vacuumDb` / `checkpointDb` / `backupDb(deps, name)` | `src/storage/boot.ts`, `src/storage/ops.ts` |
 
 `src/app.ts` mounts, in order: `stripIdentityHeaders` (all paths except `/ui/*`) → `GET /healthz` → `registerUi`
 (only when `config.ui.enabled`, §16) → `registerMcp` (only when `config.mcp.enabled`) → the `/api/v1` router (which
 calls `registerRuleRoutes`) → JSON 404. `createApiRouter(deps, { authenticate })` takes the authenticator as a
 parameter (default: the bearer gate).
-`src/index.ts` builds `Deps`: `readConfig` → `openDb` → stores → `createMailService` (with
+`src/index.ts` builds `Deps`: `readConfig` → `openStorage` (the four files, `deps.dbs`; `deps.db` = config.db) → stores → `createMailService` (with
 `imapBackendFactory`) → `createRuleEngine` when enabled → `createApp` → listen → `engine.start()`.
 
 ## 15. CLI and remote diagnosis
@@ -424,6 +468,8 @@ subjects, tokens — accounts appear by id, hosts as a keyed token `host-<8 hex>
 | `POST /api/v1/diagnose/accounts/:id/test` | the staged connection test of §6, plus per-stage timings |
 | `GET /api/v1/diagnose/logs` | the in-memory ring of recent log lines (`level`, `ch`, `since`, `limit`; ring size `MAILMANAGER_LOG_RING_SIZE`, default 2000) |
 | `GET /api/v1/diagnose/whoami` | how this caller was authenticated: kind, role, groups, scopes, which rule gave the role |
+| `GET /api/v1/diagnose/storage` | per database file (§9): basename, schema version, page size / count, free pages, file and WAL bytes, rows, oldest / newest row and cap use of each pruned table, backups in the data directory, the last prune, `PRAGMA quick_check` (`?quick_check=false` skips it), findings (unrestricted admin) |
+| `POST /api/v1/diagnose/storage/:db/vacuum` · `/checkpoint` · `/backup` | maintenance of one file (`config`, `history`, `audit`, `diag`): `VACUUM`; `wal_checkpoint(TRUNCATE)`; `VACUUM INTO <db>.backup-<UTC>.db` next to it (at most 5 kept, then 409). Unrestricted admin, audited (`storage.*`), 409 while the file is busy |
 
 Exports: `registerDiagnoseRoutes(router, deps)`, `installLogRing(size)` (`src/diagnose/routes.ts`, `ring.ts`).
 

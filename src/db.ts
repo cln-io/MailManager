@@ -1,34 +1,55 @@
 /**
- * The local SQLite database (Node's built-in node:sqlite: no native npm dependency). docs/SCOPE.md §9.
+ * The local SQLite databases (Node's built-in node:sqlite: no native npm dependency). docs/SCOPE.md §9.
  *
- *   accounts      mailbox accounts (src/store/accounts.ts). No password column, ever.
- *   rules         per-account rules; match / actions are JSON text (src/rules/store.ts)
- *   rule_cursors  last UID handled per (account, folder); reset when UIDVALIDITY changes
- *   rule_runs     one row per (rule, message) match: what was done or would have been done (+ uidvalidity, step 2)
- *   rule_applied  the engine's idempotency marker: per (account, folder, uidvalidity, uid, rule) how many actions of
- *                 a live rule are done; deleted when the cursor passes the message (step 4). NOT a log: never pruned.
- *   audit         writes, byte downloads, account / rule changes (src/store/audit.ts); events of one caller
- *                 folded per 60 s (a successful change only when identical) (count, last_at; step 4)
- *   webhooks           per-account webhooks: folder, url (query = secret), payload; no signing secret (step 3)
- *   webhook_cursors    last UID seen per (account, folder) by the webhook watcher (step 3)
- *   webhook_deliveries the outbox: one row per (webhook, arrival), ids only, no mail content (step 3). Its OPEN rows
- *                      (pending / held) are the sender's work state and are never pruned — bounded per webhook by
- *                      MAILMANAGER_WEBHOOK_MAX_BACKLOG; only its TERMINAL rows (delivered / failed) are pruned (step 5)
+ * FOUR files, one per concern (each its own schema version, migrations, prune and size; WAL, the same pragmas):
  *
- * Size (docs/SCOPE.md §9): the file is a small, HARD-bounded log, never a cache of mail. accounts / rules /
- * rule_cursors / rule_applied / schema_version are bounded by configuration; rule_runs and audit by age (retention
- * days) AND by a row cap (pruneOld, plus the stores' inline cap guard; audit has a floor of recent rows the cap never
- * touches); webhook_deliveries' terminal rows the same way, its open rows by the per-webhook backlog limit.
- * tests/db-size.test.ts fails on a table in neither list.
+ *   config.db   what the service is told and the work state that must COMMIT WITH it — back this one up:
+ *     accounts            mailbox accounts (src/store/accounts.ts). No password column, ever.
+ *     rules               per-account rules; match / actions are JSON text (src/rules/store.ts)
+ *     rule_cursors        last UID handled per (account, folder); reset when UIDVALIDITY changes
+ *     rule_applied        the engine's idempotency marker: per (account, folder, uidvalidity, uid, rule) how many actions
+ *                         of a live rule are done; deleted when the cursor passes the message. NOT a log: never pruned.
+ *     webhooks            per-account webhooks: folder, url (query = secret), payload; no signing secret
+ *     webhook_cursors     last UID seen per (account, folder) by the webhook watcher
+ *     webhook_deliveries  the outbox: one row per (webhook, arrival), ids only. Its OPEN rows (pending / held) are the
+ *                         sender's work state, never pruned (bounded per webhook by MAILMANAGER_WEBHOOK_MAX_BACKLOG);
+ *                         its TERMINAL rows (delivered / failed) are pruned like a log
+ *     settings            a few fixed keys (the install key of the diagnose tokens, the record of the legacy split)
+ *   history.db  what rules did — a pruned view, no decision reads it:
+ *     rule_runs           one row per (rule, message) match: what was done or would have been done
+ *   audit.db    who changed what:
+ *     audit               writes, byte downloads, account / rule / webhook changes, refusals; folded per 60 s
+ *   diag.db     troubleshooting, disposable (delete it while stopped: recreated empty on boot):
+ *     log_lines           persisted log history (bounded by lines, bytes, age)
+ *     error_groups        one row per distinct error (fingerprint), with counts, versions, state
+ *     error_samples       a few recent occurrences of each group (safe fields only)
+ *     imap_traces         time-boxed mailbox command traces (one per start)
+ *     imap_trace_events   the traced operations: name, status, bytes, ms, folder as a keyed token — never arguments
+ *     process_runs        one row per process start: version, how the run ended (the restart marker)
+ *     diag_state          a few fixed keys (last prune per file, …)
+ *   + in each file: schema_versions (its own version), and in config / history / audit legacy_import (the record of
+ *     the rows copied from the single-file layout, src/storage/split.ts).
  *
- * The PRUNED part of a pruned table (PRUNE_SCOPE) is a VIEW of what happened, never state a decision depends on: an
- * idempotency or cursor marker never lives in it (tests/db-size.test.ts lists every reader of PRUNED_TABLES under
- * src/; a webhook_deliveries reader that selects only open rows reads state the prune never touches).
- * auto_vacuum = INCREMENTAL + journal_size_limit + a WAL checkpoint after each prune give the space back.
+ * WHY these tables share a file: SQLite commits atomically only inside ONE file (no atomic commit across WAL databases),
+ * so tables written in one transaction, or read together in one decision, live together. config.db therefore holds
+ * the cursors, progress markers and the outbox next to the accounts / rules / webhooks they belong to: deleting an
+ * account removes its rules, cursors, markers, webhooks and outbox in one transaction; changing a rule's actions clears
+ * its progress markers in the same transaction (the engine reads both in one decision); moving a rule cursor clears
+ * the markers it passed; recording arrivals writes outbox rows and the webhook cursor together; deleting a webhook
+ * removes its deliveries and idle cursors together. rule_runs (history) and audit are views written AFTER the state
+ * they describe; losing or duplicating one of their rows on a crash never changes what the service does.
+ *
+ * Size (docs/SCOPE.md §9): every file is small and HARD-bounded, never a cache of mail. CONFIG_BOUNDED_TABLES are bounded
+ * by configuration; PRUNED_TABLES by age AND a row cap (pruneOld, plus inline cap guards; audit has a floor of recent
+ * rows the cap never touches; log_lines also by bytes). tests/db-size.test.ts fails on a table in neither list.
+ *
+ * The PRUNED part of a pruned table (PRUNE_SCOPE) is a VIEW of what happened, never state a decision depends on
+ * (tests/db-size.test.ts lists every reader). auto_vacuum = INCREMENTAL + journal_size_limit + a WAL checkpoint after
+ * each prune give the space back.
  *
  * Booleans are INTEGER 0/1; times are ISO 8601 UTC text.
- * Schema changes: bump SCHEMA_VERSION and add a NEW numbered step. Migration 1 may be edited until the first
- * release; after that a migration body is NEVER edited (deployed databases have already run it).
+ * Schema changes: bump the file's version and add a NEW numbered step to its list. Once released a step is NEVER
+ * edited (deployed databases have already run it). The single-file layout's steps are frozen in src/storage/legacy.ts.
  */
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -36,11 +57,31 @@ import { DatabaseSync } from 'node:sqlite';
 import { log } from './log.js';
 import { DEFAULT_AUDIT_MAX_ROWS, DEFAULT_AUDIT_MIN_KEEP_HOURS, DEFAULT_WEBHOOK_DELIVERIES_MAX_ROWS } from './types.js';
 
-export const SCHEMA_VERSION = 5;
+export type Db = DatabaseSync;
 
-/** Exported for the upgrade test only. */
-export const MIGRATIONS: Record<number, string> = {
-  1: `
+export const DB_NAMES = ['config', 'history', 'audit', 'diag'] as const;
+export type DbName = typeof DB_NAMES[number];
+
+/** The four open files. In tests they may all be the SAME connection (openDb(':memory:'), the 'all' layout). */
+export type Databases = Record<DbName, Db>;
+
+const LEGACY_IMPORT_DDL = `
+    CREATE TABLE IF NOT EXISTS legacy_import (
+      table_name TEXT PRIMARY KEY,
+      rows       INTEGER NOT NULL,
+      checksum   TEXT NOT NULL,
+      at         TEXT NOT NULL
+    );`;
+
+/**
+ * The schema of each file: its version and numbered steps. Step 1 of each file is the layout of the single-file
+ * schema 5 for the tables the file holds (same columns, same indexes), minus the foreign keys that would cross files.
+ */
+export const DB_SCHEMAS: Readonly<Record<DbName, { readonly version: number; readonly migrations: Readonly<Record<number, string>> }>> = {
+  config: {
+    version: 1,
+    migrations: {
+      1: `
     CREATE TABLE IF NOT EXISTS accounts (
       id                TEXT PRIMARY KEY,
       name              TEXT NOT NULL,
@@ -85,53 +126,18 @@ export const MIGRATIONS: Record<number, string> = {
       PRIMARY KEY (account_id, folder)
     );
 
-    CREATE TABLE IF NOT EXISTS rule_runs (
-      id         INTEGER PRIMARY KEY AUTOINCREMENT,
-      at         TEXT NOT NULL,
-      rule_id    INTEGER NOT NULL,
-      account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
-      folder     TEXT NOT NULL,
-      uid        INTEGER NOT NULL,
-      message_id TEXT,
-      subject    TEXT NOT NULL,
-      outcome    TEXT NOT NULL,
-      actions    TEXT NOT NULL,
-      code       TEXT
+    CREATE TABLE IF NOT EXISTS rule_applied (
+      account_id   TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+      folder       TEXT NOT NULL,
+      uidvalidity  INTEGER NOT NULL,
+      uid          INTEGER NOT NULL,
+      rule_id      INTEGER NOT NULL REFERENCES rules(id) ON DELETE CASCADE,
+      actions_done INTEGER NOT NULL DEFAULT 0,
+      at           TEXT NOT NULL,
+      PRIMARY KEY (account_id, folder, uidvalidity, uid, rule_id)
     );
-    CREATE INDEX IF NOT EXISTS rule_runs_account ON rule_runs(account_id, id);
-    CREATE INDEX IF NOT EXISTS rule_runs_rule ON rule_runs(rule_id, id);
-    CREATE INDEX IF NOT EXISTS rule_runs_at ON rule_runs(at);
+    CREATE INDEX IF NOT EXISTS rule_applied_rule ON rule_applied(rule_id);
 
-    CREATE TABLE IF NOT EXISTS audit (
-      id          INTEGER PRIMARY KEY AUTOINCREMENT,
-      at          TEXT NOT NULL,
-      actor       TEXT NOT NULL,
-      actor_sub   TEXT NOT NULL,
-      actor_kind  TEXT NOT NULL,
-      via         TEXT NOT NULL,
-      action      TEXT NOT NULL,
-      account_id  TEXT,
-      args_digest TEXT NOT NULL,
-      outcome     TEXT NOT NULL,
-      code        TEXT,
-      ms          INTEGER
-    );
-    CREATE INDEX IF NOT EXISTS audit_at ON audit(at);
-    CREATE INDEX IF NOT EXISTS audit_actor ON audit(actor, id);
-    CREATE INDEX IF NOT EXISTS audit_action ON audit(action, id);
-    CREATE INDEX IF NOT EXISTS audit_account ON audit(account_id, id);
-  `,
-  // rule_runs.uidvalidity: with (account, folder, uid) it names the message, so the engine can skip a rule that
-  // was already APPLIED to it (after a retryable failure the next poll re-reads that message). Rows written
-  // before this step keep NULL (they never match the lookup).
-  2: `
-    ALTER TABLE rule_runs ADD COLUMN uidvalidity INTEGER;
-    CREATE INDEX IF NOT EXISTS rule_runs_applied ON rule_runs(account_id, folder, uidvalidity, uid, rule_id) WHERE outcome = 'applied';
-  `,
-  // Webhooks (docs/WEBHOOKS.md). webhooks: at most MAX_WEBHOOKS_PER_ACCOUNT per account (src/webhooks/store.ts);
-  // webhook_cursors: one row per (account, folder) of a webhook; webhook_deliveries: the outbox, `at` = created
-  // (pruned by age and row cap like rule_runs / audit). No mail content: ids, size, arrival time, codes.
-  3: `
     CREATE TABLE IF NOT EXISTS webhooks (
       id                   INTEGER PRIMARY KEY AUTOINCREMENT,
       account_id           TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
@@ -182,64 +188,225 @@ export const MIGRATIONS: Record<number, string> = {
     CREATE INDEX IF NOT EXISTS webhook_deliveries_account ON webhook_deliveries(account_id, id);
     CREATE INDEX IF NOT EXISTS webhook_deliveries_webhook ON webhook_deliveries(webhook_id, status);
     CREATE INDEX IF NOT EXISTS webhook_deliveries_at ON webhook_deliveries(at);
-  `,
-  // (1) rule_applied: the engine's idempotency marker leaves the pruned log. One row per live rule in progress or
-  // done on a message the cursor has not passed yet; `actions_done` = how many of the rule's effective actions
-  // completed. Applied markers of step 2 for messages still above their cursor are carried over (full = all
-  // actions done). The rule_runs lookup index goes (nothing else reads it).
-  // (2) audit.count / audit.last_at: events of one caller are folded per 60 s (src/store/audit.ts);
-  // audit_fold serves the fold lookup (same sub + action within the window).
-  4: `
-    CREATE TABLE IF NOT EXISTS rule_applied (
-      account_id   TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
-      folder       TEXT NOT NULL,
-      uidvalidity  INTEGER NOT NULL,
-      uid          INTEGER NOT NULL,
-      rule_id      INTEGER NOT NULL REFERENCES rules(id) ON DELETE CASCADE,
-      actions_done INTEGER NOT NULL DEFAULT 0,
-      at           TEXT NOT NULL,
-      PRIMARY KEY (account_id, folder, uidvalidity, uid, rule_id)
-    );
-    CREATE INDEX IF NOT EXISTS rule_applied_rule ON rule_applied(rule_id);
-    INSERT OR IGNORE INTO rule_applied (account_id, folder, uidvalidity, uid, rule_id, actions_done, at)
-      SELECT r.account_id, r.folder, r.uidvalidity, r.uid, r.rule_id,
-             CASE WHEN json_valid(ru.actions) THEN json_array_length(ru.actions) ELSE 0 END, r.at
-      FROM rule_runs r
-      JOIN rule_cursors c ON c.account_id = r.account_id AND c.folder = r.folder AND c.uidvalidity = r.uidvalidity
-      JOIN rules ru ON ru.id = r.rule_id AND ru.account_id = r.account_id
-      WHERE r.outcome = 'applied' AND r.uid > c.last_uid;
-    DROP INDEX IF EXISTS rule_runs_applied;
-
-    ALTER TABLE audit ADD COLUMN count INTEGER NOT NULL DEFAULT 1;
-    ALTER TABLE audit ADD COLUMN last_at TEXT;
-    CREATE INDEX IF NOT EXISTS audit_fold ON audit(actor_sub, action, at);
-  `,
-  // The webhook outbox's work state leaves the prune: pending / held rows are never removed by the age or cap prune
-  // (only delivered / failed are; age = updated_at, the time the row became terminal), and are bounded per webhook
-  // by MAILMANAGER_WEBHOOK_MAX_BACKLOG (src/webhooks/store.ts). webhook_deliveries_open serves the per-webhook
-  // backlog count and its oldest-first overflow; the two terminal indexes serve the cap's cut-off and the age prune.
-  5: `
     CREATE INDEX IF NOT EXISTS webhook_deliveries_open ON webhook_deliveries(webhook_id, id) WHERE status IN ('pending', 'held');
     CREATE INDEX IF NOT EXISTS webhook_deliveries_terminal ON webhook_deliveries(id) WHERE status IN ('delivered', 'failed');
     CREATE INDEX IF NOT EXISTS webhook_deliveries_terminal_age ON webhook_deliveries(updated_at) WHERE status IN ('delivered', 'failed');
+
+    CREATE TABLE IF NOT EXISTS settings (
+      key        TEXT PRIMARY KEY,
+      value      TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+${LEGACY_IMPORT_DDL}
   `,
+    },
+  },
+  history: {
+    version: 1,
+    migrations: {
+      // rule_runs as in the single-file schema 5 (step 2 added uidvalidity), without the cross-file account FK:
+      // deleting an account removes its runs here right after the config transaction (src/store/accounts.ts)
+      1: `
+    CREATE TABLE IF NOT EXISTS rule_runs (
+      id          INTEGER PRIMARY KEY AUTOINCREMENT,
+      at          TEXT NOT NULL,
+      rule_id     INTEGER NOT NULL,
+      account_id  TEXT NOT NULL,
+      folder      TEXT NOT NULL,
+      uid         INTEGER NOT NULL,
+      message_id  TEXT,
+      subject     TEXT NOT NULL,
+      outcome     TEXT NOT NULL,
+      actions     TEXT NOT NULL,
+      code        TEXT,
+      uidvalidity INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS rule_runs_account ON rule_runs(account_id, id);
+    CREATE INDEX IF NOT EXISTS rule_runs_rule ON rule_runs(rule_id, id);
+    CREATE INDEX IF NOT EXISTS rule_runs_at ON rule_runs(at);
+${LEGACY_IMPORT_DDL}
+  `,
+    },
+  },
+  audit: {
+    version: 1,
+    migrations: {
+      // audit as in the single-file schema 5 (step 4 added count / last_at), plus request_id: the id of the HTTP
+      // request (or background run) that caused the event, so the audit row and its log lines can be found together
+      1: `
+    CREATE TABLE IF NOT EXISTS audit (
+      id          INTEGER PRIMARY KEY AUTOINCREMENT,
+      at          TEXT NOT NULL,
+      actor       TEXT NOT NULL,
+      actor_sub   TEXT NOT NULL,
+      actor_kind  TEXT NOT NULL,
+      via         TEXT NOT NULL,
+      action      TEXT NOT NULL,
+      account_id  TEXT,
+      args_digest TEXT NOT NULL,
+      outcome     TEXT NOT NULL,
+      code        TEXT,
+      ms          INTEGER,
+      count       INTEGER NOT NULL DEFAULT 1,
+      last_at     TEXT,
+      request_id  TEXT
+    );
+    CREATE INDEX IF NOT EXISTS audit_at ON audit(at);
+    CREATE INDEX IF NOT EXISTS audit_actor ON audit(actor, id);
+    CREATE INDEX IF NOT EXISTS audit_action ON audit(action, id);
+    CREATE INDEX IF NOT EXISTS audit_account ON audit(account_id, id);
+    CREATE INDEX IF NOT EXISTS audit_fold ON audit(actor_sub, action, at);
+${LEGACY_IMPORT_DDL}
+  `,
+    },
+  },
+  diag: {
+    version: 1,
+    migrations: {
+      1: `
+    CREATE TABLE IF NOT EXISTS log_lines (
+      id         INTEGER PRIMARY KEY AUTOINCREMENT,
+      at         TEXT NOT NULL,
+      level      TEXT NOT NULL,
+      ch         TEXT NOT NULL,
+      msg        TEXT NOT NULL,
+      request_id TEXT,
+      run_id     TEXT,
+      account_id TEXT,
+      code       TEXT,
+      line       TEXT NOT NULL,
+      bytes      INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS log_lines_at ON log_lines(at);
+    CREATE INDEX IF NOT EXISTS log_lines_request ON log_lines(request_id) WHERE request_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS log_lines_run ON log_lines(run_id) WHERE run_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS log_lines_account ON log_lines(account_id, id) WHERE account_id IS NOT NULL;
+
+    CREATE TABLE IF NOT EXISTS error_groups (
+      id              INTEGER PRIMARY KEY AUTOINCREMENT,
+      fingerprint     TEXT NOT NULL UNIQUE,
+      level           TEXT NOT NULL,
+      ch              TEXT NOT NULL,
+      code            TEXT,
+      template        TEXT NOT NULL,
+      frame           TEXT,
+      count           INTEGER NOT NULL DEFAULT 0,
+      first_seen      TEXT NOT NULL,
+      last_seen       TEXT NOT NULL,
+      versions        TEXT NOT NULL DEFAULT '[]',
+      last_request_id TEXT,
+      last_run_id     TEXT,
+      account_id      TEXT,
+      state           TEXT NOT NULL DEFAULT 'open',
+      state_at        TEXT,
+      state_by        TEXT
+    );
+    CREATE INDEX IF NOT EXISTS error_groups_seen ON error_groups(last_seen);
+    CREATE INDEX IF NOT EXISTS error_groups_account ON error_groups(account_id, id);
+
+    CREATE TABLE IF NOT EXISTS error_samples (
+      id         INTEGER PRIMARY KEY AUTOINCREMENT,
+      group_id   INTEGER NOT NULL REFERENCES error_groups(id) ON DELETE CASCADE,
+      at         TEXT NOT NULL,
+      request_id TEXT,
+      run_id     TEXT,
+      account_id TEXT,
+      fields     TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS error_samples_group ON error_samples(group_id, id);
+    CREATE INDEX IF NOT EXISTS error_samples_at ON error_samples(at);
+
+    CREATE TABLE IF NOT EXISTS imap_traces (
+      id         INTEGER PRIMARY KEY AUTOINCREMENT,
+      account_id TEXT NOT NULL,
+      started_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      ended_at   TEXT,
+      started_by TEXT NOT NULL,
+      events     INTEGER NOT NULL DEFAULT 0,
+      dropped    INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS imap_traces_account ON imap_traces(account_id, id);
+    CREATE INDEX IF NOT EXISTS imap_traces_started ON imap_traces(started_at);
+
+    CREATE TABLE IF NOT EXISTS imap_trace_events (
+      id           INTEGER PRIMARY KEY AUTOINCREMENT,
+      trace_id     INTEGER NOT NULL REFERENCES imap_traces(id) ON DELETE CASCADE,
+      at           TEXT NOT NULL,
+      account_id   TEXT NOT NULL,
+      op           TEXT NOT NULL,
+      status       TEXT NOT NULL,
+      code         TEXT,
+      stage        TEXT,
+      ms           INTEGER NOT NULL,
+      bytes_in     INTEGER,
+      bytes_out    INTEGER,
+      folder_token TEXT,
+      request_id   TEXT,
+      run_id       TEXT
+    );
+    CREATE INDEX IF NOT EXISTS imap_trace_events_trace ON imap_trace_events(trace_id, id);
+    CREATE INDEX IF NOT EXISTS imap_trace_events_at ON imap_trace_events(at);
+
+    CREATE TABLE IF NOT EXISTS process_runs (
+      id           INTEGER PRIMARY KEY AUTOINCREMENT,
+      started_at   TEXT NOT NULL,
+      version      TEXT NOT NULL,
+      git_sha      TEXT,
+      state        TEXT NOT NULL,
+      last_seen_at TEXT NOT NULL,
+      ended_at     TEXT,
+      end_reason   TEXT
+    );
+    CREATE INDEX IF NOT EXISTS process_runs_started ON process_runs(started_at);
+
+    CREATE TABLE IF NOT EXISTS diag_state (
+      key        TEXT PRIMARY KEY,
+      value      TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+  `,
+    },
+  },
 };
 
-/** Tables whose size is bounded by configuration (a few rows per account / rule): no prune needed. */
+/** The tables of each file (besides schema_versions). legacy_import appears in three files. */
+export const DB_TABLES: Readonly<Record<DbName, readonly string[]>> = {
+  config: ['accounts', 'rules', 'rule_cursors', 'rule_applied', 'webhooks', 'webhook_cursors', 'webhook_deliveries', 'settings', 'legacy_import'],
+  history: ['rule_runs', 'legacy_import'],
+  audit: ['audit', 'legacy_import'],
+  diag: ['log_lines', 'error_groups', 'error_samples', 'imap_traces', 'imap_trace_events', 'process_runs', 'diag_state'],
+};
+
+/** The file a table lives in (the first file listing it). */
+export function homeOf(table: string): DbName | null {
+  for (const n of DB_NAMES) if (DB_TABLES[n].includes(table)) return n;
+  return null;
+}
+
+/** Tables whose size is bounded by configuration (a few rows per account / rule / key): no prune needed. */
 export const CONFIG_BOUNDED_TABLES = [
-  'schema_version', 'accounts', 'rules', 'rule_cursors', 'webhooks', 'webhook_cursors',
+  'schema_versions', 'accounts', 'rules', 'rule_cursors', 'webhooks', 'webhook_cursors',
   // rule_applied: rows exist only for messages at or above their (account, folder) cursor — the engine deletes them
   // when the cursor passes the uid (and all of a folder's when UIDVALIDITY resets it), the FKs when the rule or
   // the account goes, a change of a rule's actions / folder too. The cursor moves after every handled message, so
   // at rest a folder holds rows for at most the ONE message a poll stopped at: ≤ enabled rules of that folder
   // (≤ MAILMANAGER_RULES_MAX_PER_POLL × rules in any case). Bounded by configuration, not by traffic.
   'rule_applied',
+  // settings / diag_state: a fixed set of keys written by the code (SETTINGS_KEYS, DIAG_STATE_KEYS)
+  'settings', 'diag_state',
+  // legacy_import: one row per table copied from the single-file layout (≤ 9 per file)
+  'legacy_import',
 ] as const;
+
 /** The growing logs: pruned by age and by row cap (pruneOld, capTable), within PRUNE_SCOPE. */
-export const PRUNED_TABLES = ['rule_runs', 'audit', 'webhook_deliveries'] as const;
+export const PRUNED_TABLES = [
+  'rule_runs', 'audit', 'webhook_deliveries',
+  'log_lines', 'error_groups', 'error_samples', 'imap_traces', 'imap_trace_events', 'process_runs',
+] as const;
 export type PrunedTable = typeof PRUNED_TABLES[number];
 
-/** webhook_deliveries rows the prune may remove: the terminal ones (text equal to the partial indexes of step 5). */
+/** webhook_deliveries rows the prune may remove: the terminal ones (text equal to the partial indexes). */
 export const WEBHOOK_TERMINAL_SQL = "status IN ('delivered', 'failed')";
 /** webhook_deliveries rows the prune never removes: the outbox's work state (pending / held). */
 export const WEBHOOK_OPEN_SQL = "status IN ('pending', 'held')";
@@ -253,6 +420,13 @@ export const PRUNE_SCOPE: Readonly<Record<PrunedTable, { readonly ageColumn: str
   audit: { ageColumn: 'at', where: null },
   // open rows (pending / held) are the sender's work state: never pruned, bounded by MAILMANAGER_WEBHOOK_MAX_BACKLOG
   webhook_deliveries: { ageColumn: 'updated_at', where: WEBHOOK_TERMINAL_SQL },
+  log_lines: { ageColumn: 'at', where: null },
+  // a group is kept while it recurs: its age is the LAST time it was seen
+  error_groups: { ageColumn: 'last_seen', where: null },
+  error_samples: { ageColumn: 'at', where: null },
+  imap_traces: { ageColumn: 'started_at', where: null },
+  imap_trace_events: { ageColumn: 'at', where: null },
+  process_runs: { ageColumn: 'started_at', where: null },
 });
 const scopeAnd = (table: PrunedTable): string => (PRUNE_SCOPE[table].where ? ` AND ${PRUNE_SCOPE[table].where}` : '');
 
@@ -263,32 +437,93 @@ export const CAP_CHECK_EVERY = 500;
 export const ONE_TIME_VACUUM_MAX_BYTES = 64 * 1024 * 1024;
 const JOURNAL_SIZE_LIMIT = 4 * 1024 * 1024;
 
+/** diag.db fixed caps (not configurable: the file is disposable and small by design; SCOPE §9). */
+export const ERROR_GROUPS_MAX_ROWS = 500;
+export const ERROR_SAMPLES_PER_GROUP = 5;
+export const ERROR_SAMPLES_MAX_ROWS = ERROR_GROUPS_MAX_ROWS * ERROR_SAMPLES_PER_GROUP;
+export const IMAP_TRACES_MAX_ROWS = 200;
+export const IMAP_TRACE_EVENTS_MAX_ROWS = 20_000;
+export const PROCESS_RUNS_MAX_ROWS = 200;
+/** Log history defaults (MAILMANAGER_LOG_HISTORY_*). */
+export const DEFAULT_LOG_HISTORY_MAX_LINES = 20_000;
+export const DEFAULT_LOG_HISTORY_DAYS = 7;
+export const DEFAULT_LOG_HISTORY_MAX_BYTES = 16 * 1024 * 1024;
+
 const pragmaNumber = (db: DatabaseSync, name: string): number => {
   const row = db.prepare(`PRAGMA ${name}`).get() as Record<string, unknown> | undefined;
   return Number(Object.values(row ?? {})[0] ?? 0);
 };
 
-export type Db = DatabaseSync;
+const tableExists = (db: Db, name: string): boolean =>
+  !!db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = ?").get(name);
 
-export function openDb(path: string): Db {
+/** A file holding the single-file layout (src/storage/legacy.ts) must never be opened as one of the four. */
+export class LegacyDatabaseError extends Error {
+  constructor() { super('this file is a single-file (legacy) database; it is split at boot, never opened directly'); this.name = 'LegacyDatabaseError'; }
+}
+
+export interface OpenOptions {
+  /** Read-only: no pragma that writes, no migration (mailmanager doctor). A missing or too-new schema throws. */
+  readOnly?: boolean;
+}
+
+/** The schema version a file records for `which` (null = none recorded). */
+export function schemaVersionOf(db: Db, which: DbName): number | null {
+  try {
+    if (!tableExists(db, 'schema_versions')) return null;
+    const row = db.prepare('SELECT version FROM schema_versions WHERE file = ?').get(which) as { version?: number | bigint } | undefined;
+    return row?.version === undefined ? null : Number(row.version);
+  } catch { return null; }
+}
+
+/**
+ * Opens one file and brings it to its schema (`which`), or — `'all'`, tests only — every file's tables in ONE
+ * connection (each file's version recorded under its name). A file with the single-file layout throws
+ * LegacyDatabaseError; a schema newer than this build throws.
+ */
+export function openDb(path: string, which: DbName | 'all' = 'all', opts: OpenOptions = {}): Db {
+  const names: readonly DbName[] = which === 'all' ? DB_NAMES : [which];
+  if (opts.readOnly) {
+    const db = new DatabaseSync(path, { readOnly: true });
+    try {
+      db.exec('PRAGMA busy_timeout = 5000');
+      if (tableExists(db, 'schema_version')) throw new LegacyDatabaseError();
+      for (const n of names) {
+        const v = schemaVersionOf(db, n);
+        if (v === null) throw new Error(`database file has no ${n} schema`);
+        if (v > DB_SCHEMAS[n].version) throw new Error(`database ${n} schema ${v} is newer than this build (${DB_SCHEMAS[n].version})`);
+      }
+    } catch (e) { db.close(); throw e; }
+    return db;
+  }
   if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
   const db = new DatabaseSync(path);
-  // auto_vacuum must be chosen before the first table exists: a NEW file gets it here, before any migration
-  const fresh = Number((db.prepare('SELECT COUNT(*) AS n FROM sqlite_master').get() as { n: number | bigint }).n) === 0;
-  if (fresh) db.exec('PRAGMA auto_vacuum = INCREMENTAL');
-  db.exec(`PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA journal_size_limit = ${JOURNAL_SIZE_LIMIT};`);
-  if (!fresh && pragmaNumber(db, 'auto_vacuum') === 0) switchToIncrementalVacuum(db);
-  db.exec('CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)');
-  const row = db.prepare('SELECT version FROM schema_version LIMIT 1').get() as { version: number } | undefined;
-  let current = row?.version ?? 0;
-  if (current > SCHEMA_VERSION) throw new Error(`database schema ${current} is newer than this build (${SCHEMA_VERSION})`);
-  while (current < SCHEMA_VERSION) {
+  try {
+    // auto_vacuum must be chosen before the first table exists: a NEW file gets it here, before any migration
+    const fresh = Number((db.prepare('SELECT COUNT(*) AS n FROM sqlite_master').get() as { n: number | bigint }).n) === 0;
+    if (fresh) db.exec('PRAGMA auto_vacuum = INCREMENTAL');
+    db.exec(`PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA journal_size_limit = ${JOURNAL_SIZE_LIMIT};`);
+    if (tableExists(db, 'schema_version')) throw new LegacyDatabaseError();
+    if (!fresh && pragmaNumber(db, 'auto_vacuum') === 0) switchToIncrementalVacuum(db);
+    db.exec('CREATE TABLE IF NOT EXISTS schema_versions (file TEXT PRIMARY KEY, version INTEGER NOT NULL)');
+    for (const n of names) migrate(db, n);
+  } catch (e) {
+    try { db.close(); } catch { /* already closed */ }
+    throw e;
+  }
+  return db;
+}
+
+function migrate(db: Db, which: DbName): void {
+  const { version, migrations } = DB_SCHEMAS[which];
+  let current = schemaVersionOf(db, which) ?? 0;
+  if (current > version) throw new Error(`database ${which} schema ${current} is newer than this build (${version})`);
+  while (current < version) {
     const next = current + 1;
     db.exec('BEGIN');
     try {
-      db.exec(MIGRATIONS[next]);
-      if (row || current > 0) db.prepare('UPDATE schema_version SET version = ?').run(next);
-      else db.prepare('INSERT INTO schema_version (version) VALUES (?)').run(next);
+      db.exec(migrations[next]);
+      db.prepare('INSERT INTO schema_versions (file, version) VALUES (?, ?) ON CONFLICT (file) DO UPDATE SET version = excluded.version').run(which, next);
       db.exec('COMMIT');
     } catch (e) {
       db.exec('ROLLBACK');
@@ -296,7 +531,41 @@ export function openDb(path: string): Db {
     }
     current = next;
   }
-  return db;
+}
+
+/** Paths of the four files (':memory:' allowed per file). */
+export type DbPaths = Record<DbName, string>;
+
+/** Opens the four files (each brought to its schema). On a failure the ones already open are closed. */
+export function openDatabases(paths: DbPaths): Databases {
+  const out: Partial<Databases> = {};
+  try {
+    for (const n of DB_NAMES) out[n] = openDb(paths[n], n);
+  } catch (e) {
+    for (const d of Object.values(out)) try { d.close(); } catch { /* closing */ }
+    throw e;
+  }
+  return out as Databases;
+}
+
+/** Four separate in-memory databases (the production layout, for tests and for the not-configured fallback). */
+export function memoryDatabases(): Databases {
+  return openDatabases({ config: ':memory:', history: ':memory:', audit: ':memory:', diag: ':memory:' });
+}
+
+/** The same connection for every file (a Db opened with openDb(path) / openDb(path, 'all')). */
+export function singleDatabases(db: Db): Databases {
+  return { config: db, history: db, audit: db, diag: db };
+}
+
+/** The four files of a Deps (deps.dbs, else deps.db for every file). */
+export function dbsOf(deps: { db: Db; dbs?: Databases }): Databases {
+  return deps.dbs ?? singleDatabases(deps.db);
+}
+
+/** Closes each distinct connection once (never throws). */
+export function closeDatabases(dbs: Databases): void {
+  for (const d of new Set(Object.values(dbs))) { try { d.close(); } catch { /* already closed */ } }
 }
 
 /**
@@ -405,6 +674,17 @@ export function capTable(db: Db, table: PrunedTable, maxRows: number, opts: CapO
   return removed;
 }
 
+/**
+ * log_lines only: keeps the newest rows whose `bytes` add up to at most `maxBytes` (0 = no byte cap). One window
+ * query finds the newest row past the budget; everything up to it goes.
+ */
+export function capLogBytes(db: Db, maxBytes: number): number {
+  if (!(maxBytes > 0)) return 0;
+  const row = db.prepare(`SELECT id FROM (SELECT id, SUM(bytes) OVER (ORDER BY id DESC) AS total FROM log_lines)
+    WHERE total > ? ORDER BY id DESC LIMIT 1`).get(Math.floor(maxBytes)) as { id: number | bigint } | undefined;
+  return row ? Number(db.prepare('DELETE FROM log_lines WHERE id <= ?').run(row.id).changes) : 0;
+}
+
 /** Gives freed pages back to the file system and truncates the -wal file. Never throws. */
 export function reclaimSpace(db: Db): void {
   try {
@@ -438,8 +718,17 @@ export function createCapGuard(db: Db, table: PrunedTable, maxRows: number, ever
   };
 }
 
+export interface LogHistoryBounds {
+  /** Newest lines kept (0 = log history off: the table is emptied). */
+  maxLines: number;
+  /** Days of lines kept (0 = no age bound). Also the age bound of the IMAP traces. */
+  days: number;
+  /** Sum of the stored line bytes kept (0 = no byte cap). */
+  maxBytes: number;
+}
+
 export interface PruneOptions {
-  /** Rows older than this many days go (0 = no age bound). */
+  /** Rows older than this many days go (0 = no age bound): rule_runs, audit, terminal deliveries, error log, process runs. */
   days: number;
   /** Newest rows of audit kept (0 = no cap). */
   auditMaxRows: number;
@@ -451,30 +740,69 @@ export interface PruneOptions {
   auditMinKeepHours?: number;
   /** The audit hard ceiling the floor cannot override (≥ 1). Default defaultAuditHardMaxRows(auditMaxRows). */
   auditHardMaxRows?: number;
+  /** log_lines and the IMAP traces (absent = the defaults). */
+  logHistory?: LogHistoryBounds;
 }
 
-export interface PruneResult { rule_runs: number; audit: number; webhook_deliveries: number }
+export type PruneResult = Record<PrunedTable, number>;
+
+const isDb = (x: unknown): x is Db => !!x && typeof (x as Db).prepare === 'function' && typeof (x as Db).exec === 'function';
 
 /**
- * THE prune of the log tables (at start and on the timer, src/index.ts), each within its PRUNE_SCOPE (never a
- * pending / held webhook delivery): age bound, then row cap; then the
- * space is given back (incremental vacuum + WAL checkpoint TRUNCATE). Returns the rows removed per table.
+ * The connection holding `table`: in a Databases map the table's home file; with a single connection, that
+ * connection when it has the table (null otherwise).
  */
-export function pruneOld(db: Db, opts: PruneOptions, now: number = Date.now()): PruneResult {
-  const out: PruneResult = { rule_runs: 0, audit: 0, webhook_deliveries: 0 };
-  if (opts.days > 0) {
-    const cutoff = new Date(now - opts.days * 86_400_000).toISOString();
-    for (const t of PRUNED_TABLES) out[t] += Number(db.prepare(`DELETE FROM ${t} WHERE ${PRUNE_SCOPE[t].ageColumn} < ?${scopeAnd(t)}`).run(cutoff).changes);
+export function holderOf(target: Db | Partial<Databases>, table: string): Db | null {
+  if (isDb(target)) return tableExists(target, table) ? target : null;
+  const home = homeOf(table);
+  const db = home ? target[home] : undefined;
+  return db && tableExists(db, table) ? db : null;
+}
+
+/**
+ * THE prune of the log tables (at start and on the timer, src/index.ts), each in the file that holds it and within
+ * its PRUNE_SCOPE (never a pending / held webhook delivery): age bound, then row cap (log_lines also a byte cap);
+ * then the space is given back in every file touched (incremental vacuum + WAL checkpoint TRUNCATE). `target` is
+ * the four files, or one connection holding any of the tables (tests). Returns the rows removed per table.
+ */
+export function pruneOld(target: Db | Partial<Databases>, opts: PruneOptions, now: number = Date.now()): PruneResult {
+  const out = Object.fromEntries(PRUNED_TABLES.map(t => [t, 0])) as PruneResult;
+  const lh: LogHistoryBounds = opts.logHistory ?? { maxLines: DEFAULT_LOG_HISTORY_MAX_LINES, days: DEFAULT_LOG_HISTORY_DAYS, maxBytes: DEFAULT_LOG_HISTORY_MAX_BYTES };
+  const touched = new Set<Db>();
+  const ageDays: Record<PrunedTable, number> = {
+    rule_runs: opts.days, audit: opts.days, webhook_deliveries: opts.days, error_groups: opts.days, error_samples: opts.days, process_runs: opts.days,
+    log_lines: lh.days, imap_traces: lh.days, imap_trace_events: lh.days,
+  };
+  for (const t of PRUNED_TABLES) {
+    const db = holderOf(target, t);
+    if (!db) continue;
+    touched.add(db);
+    const days = ageDays[t];
+    if (days > 0) {
+      const cutoff = new Date(now - days * 86_400_000).toISOString();
+      out[t] += Number(db.prepare(`DELETE FROM ${t} WHERE ${PRUNE_SCOPE[t].ageColumn} < ?${scopeAnd(t)}`).run(cutoff).changes);
+    }
+    switch (t) {
+      case 'rule_runs': out[t] += capTable(db, t, opts.ruleRunsMaxRows); break;
+      // audit: soft cap respecting the floor, then the hard ceiling ignoring it (capTable)
+      case 'audit': out[t] += capTable(db, t, opts.auditMaxRows, {
+        keepAfter: auditFloorAt(opts.auditMinKeepHours ?? DEFAULT_AUDIT_MIN_KEEP_HOURS, now),
+        hardMaxRows: opts.auditHardMaxRows ?? defaultAuditHardMaxRows(opts.auditMaxRows),
+      }); break;
+      case 'webhook_deliveries': out[t] += capTable(db, t, opts.webhookDeliveriesMaxRows ?? DEFAULT_WEBHOOK_DELIVERIES_MAX_ROWS); break;
+      case 'log_lines':
+        if (!(lh.maxLines > 0)) out[t] += Number(db.prepare('DELETE FROM log_lines').run().changes);
+        else out[t] += capTable(db, t, lh.maxLines) + capLogBytes(db, lh.maxBytes);
+        break;
+      case 'error_groups': out[t] += capTable(db, t, ERROR_GROUPS_MAX_ROWS); break;
+      case 'error_samples': out[t] += capTable(db, t, ERROR_SAMPLES_MAX_ROWS); break;
+      case 'imap_traces': out[t] += capTable(db, t, IMAP_TRACES_MAX_ROWS); break;
+      case 'imap_trace_events': out[t] += capTable(db, t, IMAP_TRACE_EVENTS_MAX_ROWS); break;
+      case 'process_runs': out[t] += capTable(db, t, PROCESS_RUNS_MAX_ROWS); break;
+    }
   }
-  out.rule_runs += capTable(db, 'rule_runs', opts.ruleRunsMaxRows);
-  // audit: soft cap respecting the floor, then the hard ceiling ignoring it (capTable)
-  out.audit += capTable(db, 'audit', opts.auditMaxRows, {
-    keepAfter: auditFloorAt(opts.auditMinKeepHours ?? DEFAULT_AUDIT_MIN_KEEP_HOURS, now),
-    hardMaxRows: opts.auditHardMaxRows ?? defaultAuditHardMaxRows(opts.auditMaxRows),
-  });
-  out.webhook_deliveries += capTable(db, 'webhook_deliveries', opts.webhookDeliveriesMaxRows ?? DEFAULT_WEBHOOK_DELIVERIES_MAX_ROWS);
   // always (cheap when there is nothing to give back): rows the inline cap guard removed inside a transaction, or a
   // -wal file grown by a burst, are reclaimed here too
-  reclaimSpace(db);
+  for (const db of touched) reclaimSpace(db);
   return out;
 }

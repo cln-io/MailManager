@@ -21,6 +21,7 @@ const MID = pathParam('mid', 'opaque message id (m_…)', { type: 'string', patt
 const RID = pathParam('rid', 'rule id', { type: 'integer', minimum: 1 });
 const WID = pathParam('wid', 'webhook id', { type: 'integer', minimum: 1 });
 const DID = pathParam('did', 'delivery row id', { type: 'integer', minimum: 1 });
+const DBNAME = pathParam('db', 'database file', { type: 'string', enum: ['config', 'history', 'audit', 'diag'] });
 const UNRESTRICTED = 'admin without an account restriction';
 
 function op(summary: string, role: string | null, extra: Obj, responses: Obj): Obj {
@@ -146,6 +147,10 @@ export function buildOpenApi(config: Config): Obj {
     '/api/v1/diagnose': { get: op('One paste-safe report: build, config check, switches, DB stats, accounts, rule engine, findings', 'admin', {}, { 200: ok('report', { type: 'object' }) }) },
     '/api/v1/diagnose/accounts/{id}/test': { post: op('Staged connection test with per-stage timings', 'admin', { parameters: [ACCOUNT] }, { 200: ok('test', { type: 'object' }), ...errors(404) }) },
     '/api/v1/diagnose/logs': { get: op('Recent log lines from the in-memory ring', 'admin', { parameters: [queryParam('level', ''), queryParam('ch', ''), queryParam('since', ''), queryParam('limit', '', { type: 'integer' })] }, { 200: ok('lines', { type: 'object' }) }) },
+    '/api/v1/diagnose/storage': { get: op('Per-file storage facts: sizes, pages, free pages, schema versions, rows, oldest/newest row, caps, last prune, PRAGMA quick_check', 'admin', { parameters: [queryParam('quick_check', 'false = skip the page check', { type: 'string', enum: ['true', 'false'] })] }, { 200: ok('storage', { type: 'object' }) }) },
+    '/api/v1/diagnose/storage/{db}/vacuum': { post: op('VACUUM one database file (audited; 409 while busy)', 'admin', { parameters: [DBNAME] }, { 200: ok('result', { type: 'object' }), ...errors(400, 409) }) },
+    '/api/v1/diagnose/storage/{db}/checkpoint': { post: op('WAL checkpoint (TRUNCATE) of one database file (audited; 409 while busy)', 'admin', { parameters: [DBNAME] }, { 200: ok('result', { type: 'object' }), ...errors(400, 409) }) },
+    '/api/v1/diagnose/storage/{db}/backup': { post: op('VACUUM INTO <db>.backup-<UTC>.db in the data directory (audited; 409 while busy or at 5 backups)', 'admin', { parameters: [DBNAME] }, { 200: ok('result', { type: 'object' }), ...errors(400, 409) }) },
     '/api/v1/diagnose/whoami': { get: op('How this caller was authenticated', 'admin', {}, { 200: ok('who', { type: 'object' }) }) },
   };
 

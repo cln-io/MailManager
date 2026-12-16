@@ -36,8 +36,11 @@ routes, env vars, defaults) is docs/SCOPE.md.
   `src/webhooks/` (SCOPE §18, docs/WEBHOOKS.md): `url.ts` (allow list, URL rules, masking), `secrets.ts`, `state.ts`,
   `store.ts` (webhooks + cursors + the `webhook_deliveries` outbox), `watcher.ts` (arrival detection), `sender.ts`
   (signed POST, retries), `routes.ts`, `index.ts` (runtime). `src/diagnose/`, `src/cli/` (docs/DIAGNOSE.md,
-  docs/CLI.md). `src/db.ts` numbered migrations: after the first release never edit one, add a new one.
-  The SQLite file is a small, hard-bounded log (SCOPE §9): **no table without a row cap; never store mail
+  docs/CLI.md). Storage is four SQLite files (SCOPE §9: `config.db`, `history.db`, `audit.db`, `diag.db`), each with
+  its own numbered migrations in `DB_SCHEMAS` (`src/db.ts`): after a release never edit one, add a new one. Tables
+  written in one transaction or read together in a decision live in ONE file (no atomic commit across files). The
+  single-file layout of earlier releases is frozen in `src/storage/legacy.ts` (never edit it) and split at boot by
+  `src/storage/split.ts`. The files are small, hard-bounded logs: **no table without a row cap; never store mail
   content.** A new table is listed in `CONFIG_BOUNDED_TABLES` or pruned through `pruneOld` + `PRUNED_TABLES`
   (age + row cap) — `tests/db-size.test.ts` fails otherwise; stored text is clipped (byte bound per row).
   **An idempotency or cursor marker never lives in a pruned table; request volume never decides how long audit

@@ -14,7 +14,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { buildInfo } from '../build-info.js';
 import { ENV_VARS, mcpGroupVarNames, unknownServerVars } from '../env-vars.js';
-import { auditFloorBreach } from '../db.js';
+import { auditFloorBreach, DB_NAMES, DB_TABLES, dbsOf, schemaVersionOf, type Db, type DbName } from '../db.js';
+import { storageStatusOf } from '../storage/status.js';
+import type { StorageStatus } from '../storage/split.js';
 import { safe } from '../log.js';
 import { ERROR_STATUS, WEBHOOK_ERROR_CODES, type Account, type Deps, type ErrorCode, type Principal, type Rule, type Webhook } from '../types.js';
 import { webhooksOf } from '../webhooks/index.js';
@@ -86,6 +88,26 @@ export interface WebhookAccountView {
   dropped: Array<{ webhook: number; backlog_overflow: number; expired_held: number; last_at: string | null }>;
 }
 
+export interface DbFileView {
+  name: DbName;
+  /** The file's basename (never a directory); ':memory:' in memory. */
+  file: string;
+  schema_version: number | null;
+  size_bytes: number | null;
+  file_bytes: number | null;
+  wal_bytes: number | null;
+  writable: boolean | null;
+  tables: Record<string, number | null>;
+}
+
+export interface StorageView {
+  state: StorageStatus['state'] | 'unknown';
+  legacy: StorageStatus['legacy'];
+  split: StorageStatus['split'];
+  error: StorageStatus['error'];
+  warnings: string[];
+}
+
 export interface DiagnoseReport {
   generated_at: string;
   build: { version: string; git_sha: string | null; build_date: string | null; node: string; uptime_sec: number; platform: string };
@@ -121,14 +143,22 @@ export interface DiagnoseReport {
   };
   limits: { max_message_bytes: number; text_clip_chars: number; rate_limit_per_min: number; retention_days: number; rules_min_poll_sec: number; rules_max_per_poll: number };
   db: {
-    ok: boolean; writable: boolean | null; schema_version: number | null;
-    /** page_count × page_size (the space the tables use; after a prune the file shrinks to it). */
+    /** Every table of every file could be read. */
+    ok: boolean;
+    /** Every file can be written (a lock is taken and released per file; nothing is written). */
+    writable: boolean | null;
+    /** config.db's schema version (per file: `files`). */
+    schema_version: number | null;
+    /** Sums over the four files: pages in use, bytes on disk, -wal bytes (null: in memory). */
     size_bytes: number | null;
-    /** The database file and its -wal file on disk (null: in memory, or not readable). */
     file_bytes: number | null;
     wal_bytes: number | null;
-    /** Rows per table. */
+    /** Rows per table (all files). */
     tables: Record<string, number | null>;
+    /** Per file: basename, schema version, sizes, writable, its tables. */
+    files: DbFileView[];
+    /** Storage layout: fresh / current / migrated / error, the kept legacy file, this boot's split, errors. */
+    storage: StorageView;
     /** The bounds of the log tables (docs/SCOPE.md §9): age, row caps, the audit floor (0 = off). */
     bounds: { retention_days: number; audit_max_rows: number; rule_runs_max_rows: number; audit_min_keep_hours: number; audit_hard_max_rows: number };
     /** Since this process started: audit rows younger than the floor dropped by the hard ceiling (null = none). */
@@ -196,54 +226,91 @@ export function envRows(env: NodeJS.ProcessEnv): EnvRow[] {
   });
 }
 
-const TABLES = ['accounts', 'rules', 'rule_cursors', 'rule_applied', 'rule_runs', 'audit', 'webhooks', 'webhook_cursors', 'webhook_deliveries'] as const;
-
 /** Reporting only: the actor subs with the most audit rows since `since` (top 5). */
-function auditTopSubs(deps: Deps, since: string): DiagnoseReport['db']['audit_top_subs_last_hour'] {
+function auditTopSubs(db: Db, since: string): DiagnoseReport['db']['audit_top_subs_last_hour'] {
   try {
-    const rows = deps.db.prepare(`SELECT actor_sub, COUNT(*) AS n, SUM(count) AS events FROM audit WHERE at >= ?
+    const rows = db.prepare(`SELECT actor_sub, COUNT(*) AS n, SUM(count) AS events FROM audit WHERE at >= ?
       GROUP BY actor_sub ORDER BY n DESC, actor_sub LIMIT 5`).all(since) as Array<{ actor_sub: unknown; n: number | bigint; events: number | bigint | null }>;
     return rows.map(r => ({ actor_sub: safe(r.actor_sub, 100), rows: Number(r.n), events: Number(r.events ?? r.n) }));
   } catch { return []; }
 }
 
-function dbFacts(deps: Deps, nowMs: number): DiagnoseReport['db'] {
-  const db = deps.db;
-  const tables: Record<string, number | null> = {};
+const pragmaOf = (db: Db, name: string): number | null => {
+  try {
+    const row = db.prepare(`PRAGMA ${name}`).get() as Record<string, unknown> | undefined;
+    const n = Number(Object.values(row ?? {})[0]);
+    return Number.isFinite(n) ? n : null;
+  } catch { return null; }
+};
+
+/** Facts of one file: tables, version, sizes, writable (a reserved lock taken and released; nothing is written). */
+export function fileFacts(db: Db, name: DbName, filePath: string): { view: DbFileView; ok: boolean } {
   let ok = true;
-  for (const t of TABLES) {
+  const tables: Record<string, number | null> = {};
+  for (const t of DB_TABLES[name]) {
+    if (t === 'legacy_import' || t === 'settings' || t === 'diag_state') continue;
     try {
       const row = db.prepare(`SELECT COUNT(*) AS n FROM ${t}`).get() as { n?: number | bigint } | undefined;
       tables[t] = row?.n === undefined ? null : Number(row.n);
     } catch { tables[t] = null; ok = false; }
   }
-  let schemaVersion: number | null = null;
-  try {
-    const row = db.prepare('SELECT MAX(version) AS v FROM schema_version').get() as { v?: number | bigint | null } | undefined;
-    schemaVersion = row?.v === undefined || row.v === null ? null : Number(row.v);
-  } catch { ok = false; }
-  let size: number | null = null;
-  try {
-    const pc = db.prepare('PRAGMA page_count').get() as Record<string, unknown> | undefined;
-    const ps = db.prepare('PRAGMA page_size').get() as Record<string, unknown> | undefined;
-    const a = Number(Object.values(pc ?? {})[0]); const b = Number(Object.values(ps ?? {})[0]);
-    size = Number.isFinite(a) && Number.isFinite(b) ? a * b : null;
-  } catch { /* size stays unknown */ }
+  const version = schemaVersionOf(db, name);
+  if (version === null) ok = false;
+  const pc = pragmaOf(db, 'page_count');
+  const ps = pragmaOf(db, 'page_size');
   let writable: boolean | null = null;
   try {
-    // a reserved lock taken and released: refused on a read-only file / volume; nothing is written
     if (!(db as { isTransaction?: boolean }).isTransaction) {
       db.exec('BEGIN IMMEDIATE');
       db.exec('ROLLBACK');
       writable = true;
     }
   } catch { writable = false; }
-  const fileSize = (suffix: string): number | null => {
-    const p = deps.config.dbPath;
-    if (typeof p !== 'string' || !p || p === ':memory:') return null;
-    try { return fs.statSync(p + suffix).size; } catch { return suffix ? 0 : null; }
+  const memory = typeof filePath !== 'string' || !filePath || filePath === ':memory:';
+  const size = (suffix: string): number | null => {
+    if (memory) return null;
+    try { return fs.statSync(filePath + suffix).size; } catch { return suffix ? 0 : null; }
   };
-  const oldest = (t: 'audit' | 'rule_runs'): string | null => {
+  return {
+    ok,
+    view: {
+      name, file: memory ? ':memory:' : path.basename(filePath), schema_version: version,
+      size_bytes: pc !== null && ps !== null ? pc * ps : null, file_bytes: size(''), wal_bytes: size('-wal'), writable, tables,
+    },
+  };
+}
+
+const sumOrNull = (xs: Array<number | null>): number | null => (xs.every(x => x === null) ? null : xs.reduce<number>((a, x) => a + (x ?? 0), 0));
+
+function storageView(deps: Deps): StorageView {
+  const s = storageStatusOf(deps);
+  if (!s) return { state: 'unknown', legacy: null, split: null, error: null, warnings: [] };
+  return {
+    state: s.state,
+    legacy: s.legacy ? { kept_as: safe(s.legacy.kept_as, 200), bytes: s.legacy.bytes, migrated_at: isoOrNull(s.legacy.migrated_at) } : null,
+    split: s.split ? { tables: { ...s.split.tables }, ms: s.split.ms, resumed: s.split.resumed, from_version: s.split.from_version } : null,
+    error: s.error ? { code: s.error.code, message: s.error.message, ...(s.error.table ? { table: s.error.table } : {}) } : null,
+    warnings: [...s.warnings],
+  };
+}
+
+function dbFacts(deps: Deps, nowMs: number): DiagnoseReport['db'] {
+  const dbs = dbsOf(deps);
+  const paths = deps.config.dbPaths ?? { config: deps.config.dbPath, history: deps.config.dbPath, audit: deps.config.dbPath, diag: deps.config.dbPath };
+  const files: DbFileView[] = [];
+  let ok = true;
+  const seen = new Set<Db>();
+  for (const n of DB_NAMES) {
+    const f = fileFacts(dbs[n], n, seen.has(dbs[n]) ? ':memory:' : paths[n]);
+    // one connection for every file (tests): its sizes are counted once
+    if (seen.has(dbs[n])) { f.view.size_bytes = null; f.view.file_bytes = null; f.view.wal_bytes = null; }
+    seen.add(dbs[n]);
+    files.push(f.view);
+    if (!f.ok) ok = false;
+  }
+  const tables: Record<string, number | null> = {};
+  for (const f of files) Object.assign(tables, f.tables);
+  const oldest = (db: Db, t: 'audit' | 'rule_runs'): string | null => {
     try {
       const row = db.prepare(`SELECT at FROM ${t} ORDER BY id LIMIT 1`).get() as { at?: unknown } | undefined;
       return isoOrNull(row?.at);
@@ -251,14 +318,22 @@ function dbFacts(deps: Deps, nowMs: number): DiagnoseReport['db'] {
   };
   const cfg = deps.config;
   return {
-    ok, writable, schema_version: schemaVersion, size_bytes: size, file_bytes: fileSize(''), wal_bytes: fileSize('-wal'), tables,
+    ok,
+    writable: files.some(f => f.writable === false) ? false : files.every(f => f.writable === true) ? true : null,
+    schema_version: files[0].schema_version,
+    size_bytes: sumOrNull(files.map(f => f.size_bytes)),
+    file_bytes: sumOrNull(files.map(f => f.file_bytes)),
+    wal_bytes: sumOrNull(files.map(f => f.wal_bytes)),
+    tables,
+    files,
+    storage: storageView(deps),
     bounds: {
       retention_days: Number(cfg.retentionDays) || 0, audit_max_rows: Number(cfg.auditMaxRows) || 0, rule_runs_max_rows: Number(cfg.ruleRunsMaxRows) || 0,
       audit_min_keep_hours: Number(cfg.auditMinKeepHours) || 0, audit_hard_max_rows: Number(cfg.auditHardMaxRows) || 0,
     },
     audit_floor_breach: auditFloorBreach(),
-    oldest_at: { audit: oldest('audit'), rule_runs: oldest('rule_runs') },
-    audit_top_subs_last_hour: auditTopSubs(deps, new Date(nowMs - 3_600_000).toISOString()),
+    oldest_at: { audit: oldest(dbs.audit, 'audit'), rule_runs: oldest(dbs.history, 'rule_runs') },
+    audit_top_subs_last_hour: auditTopSubs(dbs.audit, new Date(nowMs - 3_600_000).toISOString()),
   };
 }
 
@@ -406,8 +481,11 @@ export function buildDiagnoseReport(deps: Deps, principal: Principal | null, opt
   // ---- db
   const nowMs = (opts.now ?? new Date()).getTime();
   const db = dbFacts(deps, nowMs);
-  if (db.writable === false) findings.push(finding('error', 'db_not_writable', 'The SQLite database cannot be written: account, rule and audit changes will fail.', 'Check that the volume holding MAILMANAGER_DB_PATH is mounted read-write and owned by the container user.'));
+  if (db.writable === false) findings.push(finding('error', 'db_not_writable', `A database file cannot be written (${db.files.filter(f => f.writable === false).map(f => f.name).join(', ')}): account, rule and audit changes will fail.`, 'Check that the data volume (the directory of MAILMANAGER_DB_PATH, or the MAILMANAGER_*_DB_PATH files) is mounted read-write and owned by the container user.'));
   if (!db.ok) findings.push(finding('error', 'db_unreadable', 'Some database tables could not be read.', 'Check the container log (channel db) for the failing migration or file problem.'));
+  if (db.storage.state === 'error' && db.storage.error) findings.push(finding('error', 'storage_split_failed', `The single-file database could not be moved to the four-file layout (${db.storage.error.code}${db.storage.error.table ? `, table ${db.storage.error.table}` : ''}): ${db.storage.error.message} The service runs on empty in-memory databases and /api answers 503; the legacy file is unchanged.`, 'Read the startup lines of channel db; fix the cause (free space, file permissions) and restart. docs/UPGRADING.md "Storage" lists every code and the way back.'));
+  if (db.storage.warnings.includes('legacy_not_renamed')) findings.push(finding('warn', 'storage_legacy_not_renamed', 'The legacy database was copied and verified but could not be renamed; the rename is retried at the next start.', 'Check that the data directory is writable by the container user.'));
+  if (db.storage.legacy && db.storage.legacy.bytes !== null) findings.push(finding('info', 'storage_legacy_kept', `The single-file database of an earlier release is kept as ${db.storage.legacy.kept_as} (${db.storage.legacy.bytes} bytes) since the move to the four-file layout${db.storage.legacy.migrated_at ? ` on ${db.storage.legacy.migrated_at}` : ''}.`, 'Delete it from the data volume once you are satisfied with the upgrade; it is the way back to the earlier release (docs/UPGRADING.md).'));
   const youngerThan = (at: string | null, hours: number): boolean => !!at && nowMs - Date.parse(at) < hours * 3_600_000;
   if (db.audit_floor_breach) {
     const b = db.audit_floor_breach;
