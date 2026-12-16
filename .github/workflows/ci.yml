@@ -61,16 +61,31 @@ jobs:
         run: scripts/it-down.sh
 
   image:
-    # Builds linux/amd64 + linux/arm64 (one multi-arch tag) and pushes ghcr.io/<owner>/mailmanager :latest, :main and :sha-<short> to the GitHub Container
-    # Registry (the package's visibility is set separately in its settings), on main only, after both gates. Signs in with the run's
-    # own GITHUB_TOKEN: no repository secret needed. Nothing deploys from here: a host pulls the image itself.
+    # Builds linux/amd64 and linux/arm64 each on a native runner (no emulation, so no helper image is pulled from Docker
+    # Hub; the plain `docker build` uses the engine's built-in BuildKit, no builder image either), pushes each by digest
+    # to the GitHub Container Registry, then the `image-manifest` job joins them into one multi-arch tag set
+    # ghcr.io/<owner>/mailmanager :latest, :main and :sha-<short>. On main only, after both gates. Signs in with the
+    # run's own GITHUB_TOKEN: no repository secret needed. Nothing deploys from here: a host pulls the image itself.
     if: github.ref == 'refs/heads/main' && github.actor == github.repository_owner
     needs: [check, integration]
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     permissions:
       contents: read
       packages: write
+    outputs:
+      image: ${{ steps.v.outputs.image }}
+      sha: ${{ steps.v.outputs.sha }}
+      digest-amd64: ${{ steps.push.outputs.digest-amd64 }}
+      digest-arm64: ${{ steps.push.outputs.digest-arm64 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -86,32 +101,65 @@ jobs:
             echo "version=$(node -p "require('./package.json').version")"
             echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           } >> "$GITHUB_OUTPUT"
-      # arm64 is built under emulation (no native code in the image: npm scripts are off), for arm64 hosts.
-      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-        with:
-          platforms: arm64
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+      - name: Build (native ${{ matrix.arch }})
+        env:
+          IMAGE: ${{ steps.v.outputs.image }}
+          SHA: ${{ steps.v.outputs.sha }}
+          VERSION: ${{ steps.v.outputs.version }}
+          DATE: ${{ steps.v.outputs.date }}
+          ARCH: ${{ matrix.arch }}
+          SOURCE: ${{ github.server_url }}/${{ github.repository }}
+          REVISION: ${{ github.sha }}
+        run: |
+          docker build --pull --platform "linux/$ARCH" \
+            --build-arg "MAILMANAGER_VERSION=$VERSION" \
+            --build-arg "MAILMANAGER_GIT_SHA=$SHA" \
+            --build-arg "MAILMANAGER_BUILD_DATE=$DATE" \
+            --label "org.opencontainers.image.source=$SOURCE" \
+            --label "org.opencontainers.image.revision=$REVISION" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --label org.opencontainers.image.licenses=AGPL-3.0-or-later \
+            -t "$IMAGE:build-$SHA-$ARCH" .
+      - name: Push by digest
+        id: push
+        env:
+          IMAGE: ${{ steps.v.outputs.image }}
+          SHA: ${{ steps.v.outputs.sha }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          docker push "$IMAGE:build-$SHA-$ARCH"
+          digest=$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE:build-$SHA-$ARCH" | sed 's/.*@//')
+          echo "digest-$ARCH=$digest" >> "$GITHUB_OUTPUT"
+
+  image-manifest:
+    # One multi-arch manifest list over the two per-architecture digests, tagged latest, main and sha-<short>.
+    if: github.ref == 'refs/heads/main' && github.actor == github.repository_owner
+    needs: [image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          build-args: |
-            MAILMANAGER_VERSION=${{ steps.v.outputs.version }}
-            MAILMANAGER_GIT_SHA=${{ steps.v.outputs.sha }}
-            MAILMANAGER_BUILD_DATE=${{ steps.v.outputs.date }}
-          labels: |
-            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.version=${{ steps.v.outputs.version }}
-            org.opencontainers.image.licenses=AGPL-3.0-or-later
-          tags: |
-            ${{ steps.v.outputs.image }}:latest
-            ${{ steps.v.outputs.image }}:main
-            ${{ steps.v.outputs.image }}:sha-${{ steps.v.outputs.sha }}
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Merge and push the manifest
+        env:
+          IMAGE: ${{ needs.image.outputs.image }}
+          SHA: ${{ needs.image.outputs.sha }}
+          AMD64: ${{ needs.image.outputs.digest-amd64 }}
+          ARM64: ${{ needs.image.outputs.digest-arm64 }}
+        run: |
+          test -n "$AMD64" && test -n "$ARM64"
+          for tag in latest main "sha-$SHA"; do
+            docker manifest create --amend "$IMAGE:$tag" "$IMAGE@$AMD64" "$IMAGE@$ARM64"
+            docker manifest push --purge "$IMAGE:$tag"
+          done
