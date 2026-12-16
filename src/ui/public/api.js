@@ -5,11 +5,13 @@ export const API_BASE = '/ui/api/v1';
 
 export class ApiError extends Error {
   /** `code` is the API's error code (or http_<status>); `sessionExpired` = the proxy refused us: reload. */
-  constructor(status, code, message, sessionExpired = false) {
+  constructor(status, code, message, sessionExpired = false, requestId = null) {
     super(message);
     this.status = status;
     this.code = code;
     this.sessionExpired = sessionExpired;
+    /** The server's X-Request-Id of the failed call: shown with the error, finds its log lines. */
+    this.requestId = requestId;
   }
 }
 
@@ -46,9 +48,10 @@ async function call(url, method = 'GET', body) {
   }
   if (!res.ok) {
     const own = data && typeof data.error === 'string';
+    const rid = own && typeof data.request_id === 'string' ? data.request_id : res.headers.get('x-request-id');
     // 401 from anyone, or a 403 that is not one of our JSON errors, comes from the sign-in proxy
     if (res.status === 401 || (res.status === 403 && !own)) throw new ApiError(res.status, own ? data.error : 'session_expired', 'Session expired — reload.', true);
-    throw new ApiError(res.status, own ? data.error : `http_${res.status}`, own && typeof data.message === 'string' ? data.message : `HTTP ${res.status}`);
+    throw new ApiError(res.status, own ? data.error : `http_${res.status}`, own && typeof data.message === 'string' ? data.message : `HTTP ${res.status}`, false, rid);
   }
   return data;
 }

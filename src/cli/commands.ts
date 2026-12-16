@@ -203,6 +203,23 @@ function printLogLine(ctx: Ctx, l: Record<string, unknown>): void {
   ctx.print(cut(`${clean(l.t)} ${paint(ctx.color, LEVEL_COLOR[String(l.level)] ?? 'gray', level)} ${clean(l.ch).padEnd(5)} ${clean(l.msg)}${extra ? ` ${extra}` : ''}`, ctx.width + (ctx.color ? 9 : 0)));
 }
 
+interface ErrorGroupView {
+  id: number; state: string; level: string; ch: string; code: string | null; template: string; frame: string | null; count: number;
+  first_seen: string; last_seen: string; versions: string[]; last_request_id: string | null; last_run_id: string | null; account_id: string | null;
+  state_at: string | null; state_by: string | null; samples?: Array<{ at: string; request_id: string | null; run_id: string | null; account_id: string | null; fields: Record<string, unknown> }>;
+}
+
+function printErrorGroup(ctx: Ctx, g: ErrorGroupView): void {
+  ctx.printLines(facts([
+    ['id', g.id], ['state', `${g.state}${g.state_by ? ` (${g.state_by}, ${g.state_at ?? '-'})` : ''}`], ['what', g.template], ['channel', g.ch], ['code', g.code ?? '-'],
+    ['where', g.frame ?? '-'], ['count', g.count], ['first seen', g.first_seen], ['last seen', g.last_seen], ['versions', (g.versions ?? []).join(', ')],
+    ['account', g.account_id ?? '-'], ['last request', g.last_request_id ?? '-'], ['last run', g.last_run_id ?? '-'],
+  ], ctx.width));
+  for (const x of g.samples ?? []) {
+    ctx.print(`sample ${clean(x.at)}${x.request_id ? ` request ${clean(x.request_id)}` : ''}${x.run_id ? ` run ${clean(x.run_id)}` : ''}: ${Object.entries(x.fields ?? {}).map(([k, val]) => `${clean(k)}=${clean(val)}`).join(' ')}`);
+  }
+}
+
 interface Finding { level: string; code: string; message: string; fix: string; account?: string }
 
 function printFindings(ctx: Ctx, list: Finding[]): void {
@@ -273,12 +290,14 @@ export const COMMANDS: Command[] = [
       ch: { type: 'string', arg: 'channel', desc: 'one channel: app, api, mcp, tool, mail, rules, audit, auth, db, webhooks' },
       since: { type: 'string', arg: 'iso-time', desc: 'only lines at or after this time' },
       limit: { type: 'string', arg: 'n', desc: 'at most n lines (1-1000, default 200)' },
+      'request-id': { type: 'string', arg: 'id', desc: 'only the lines of this request (X-Request-Id / request_id of an error reply)' },
+      'run-id': { type: 'string', arg: 'id', desc: 'only the lines of this background run' },
       follow: { type: 'boolean', short: 'f', desc: 'keep polling every 2 s for new lines (Ctrl-C stops)' },
     },
     async run(ctx, _pos, v) {
       const level = str(v, 'level');
       if (level && !['debug', 'info', 'warn', 'error'].includes(level)) throw usageError('--level must be debug, info, warn or error');
-      const query = { level, ch: str(v, 'ch'), since: str(v, 'since'), limit: int(v, 'limit', 1, 1000) };
+      const query = { level, ch: str(v, 'ch'), since: str(v, 'since'), limit: int(v, 'limit', 1, 1000), request_id: str(v, 'request-id'), run_id: str(v, 'run-id') };
       let r = await ctx.client.request('GET', '/diagnose/logs', { query });
       type LogsReply = { ring?: boolean; lines?: Array<Record<string, unknown>>; last_seq?: number };
       const show = (reply: LogsReply): void => {
@@ -303,7 +322,7 @@ export const COMMANDS: Command[] = [
         await ctx.io.sleep(2000, signal);
         if (signal?.aborted) break;
         try {
-          r = await ctx.client.request('GET', '/diagnose/logs', { query: { level: query.level, ch: query.ch, since, after, limit: 1000 } });
+          r = await ctx.client.request('GET', '/diagnose/logs', { query: { level: query.level, ch: query.ch, request_id: query.request_id, run_id: query.run_id, since, after, limit: 1000 } });
         } catch (e) {
           if (signal?.aborted) break;
           throw e;
@@ -313,6 +332,102 @@ export const COMMANDS: Command[] = [
         if (typeof page.last_seq === 'number') after = page.last_seq;
         const t = (page.lines ?? []).at(-1)?.t;
         if (typeof t === 'string') since = t;
+      }
+    },
+  },
+
+  {
+    name: 'logs history', args: [], summary: 'log lines kept in diag.db across restarts: filter by request, run, account, time, text (admin)',
+    example: 'mailmanager logs history --request-id req-0123456789abcdef',
+    options: {
+      level: { type: 'string', arg: 'debug|info|warn|error', desc: 'minimum level' },
+      ch: { type: 'string', arg: 'channel', desc: 'one channel' },
+      account: { type: 'string', arg: 'id', desc: 'only lines naming this account' },
+      'request-id': { type: 'string', arg: 'id', desc: 'only the lines of this request' },
+      'run-id': { type: 'string', arg: 'id', desc: 'only the lines of this background run' },
+      since: { type: 'string', arg: 'iso-time', desc: 'only lines at or after this time' },
+      until: { type: 'string', arg: 'iso-time', desc: 'only lines at or before this time' },
+      grep: { type: 'string', arg: 'text', desc: 'only lines whose message contains this text' },
+      limit: { type: 'string', arg: 'n', desc: '1-1000 (default 200)' },
+      'before-id': { type: 'string', arg: 'id', desc: 'next page: only lines with a lower id' },
+    },
+    async run(ctx, _pos, v) {
+      const query = { level: str(v, 'level'), ch: str(v, 'ch'), account: str(v, 'account'), request_id: str(v, 'request-id'), run_id: str(v, 'run-id'),
+        since: str(v, 'since'), until: str(v, 'until'), q: str(v, 'grep'), limit: int(v, 'limit', 1, 1000), before_id: int(v, 'before-id', 1, Number.MAX_SAFE_INTEGER) };
+      const r = await ctx.client.request('GET', '/diagnose/logs/history', { query });
+      type Reply = { enabled: boolean; lines: Array<Record<string, unknown>>; next_before_id: number | null };
+      out(ctx, r.json, () => {
+        const reply = r.json as Reply;
+        const lines = field<Reply['lines']>(reply, 'lines', 'array');
+        if (reply.enabled === false) ctx.io.stderr.write('note: the server keeps no log history (MAILMANAGER_LOG_HISTORY_MAX_LINES=0)\n');
+        // newest first from the server; printed oldest first like a log
+        for (const l of [...lines].reverse()) printLogLine(ctx, Object.fromEntries(Object.entries(l).filter(([k]) => k !== 'id')));
+        if (reply.next_before_id !== null) ctx.print(`older: --before-id ${clean(reply.next_before_id)}`);
+      });
+    },
+  },
+  {
+    name: 'errors list', args: [], summary: 'the error log: one row per distinct error with its count and state (admin; scoped to your accounts)',
+    example: 'mailmanager errors list --state open',
+    options: {
+      state: { type: 'string', arg: 'open|acknowledged|resolved', desc: 'only this state' },
+      ch: { type: 'string', arg: 'channel', desc: 'only this channel' },
+      account: { type: 'string', arg: 'id', desc: 'only this account' },
+      since: { type: 'string', arg: 'iso-time', desc: 'only groups seen at or after this time' },
+      limit: { type: 'string', arg: 'n', desc: '1-500 (default 50)' },
+      'before-id': { type: 'string', arg: 'id', desc: 'next page: only groups with a lower id' },
+    },
+    async run(ctx, _pos, v) {
+      const query = { state: str(v, 'state'), ch: str(v, 'ch'), account: str(v, 'account'), since: str(v, 'since'), limit: int(v, 'limit', 1, 500), before_id: int(v, 'before-id', 1, Number.MAX_SAFE_INTEGER) };
+      const r = await ctx.client.request('GET', '/diagnose/errors', { query });
+      out(ctx, r.json, () => {
+        const reply = r.json as { groups: ErrorGroupView[]; counts: Record<string, number>; next_before_id: number | null };
+        const list = field<ErrorGroupView[]>(reply, 'groups', 'array');
+        const c = field<Record<string, number>>(reply, 'counts', 'object');
+        ctx.print(`${clean(c.open ?? 0)} open, ${clean(c.acknowledged ?? 0)} acknowledged, ${clean(c.resolved ?? 0)} resolved`);
+        ctx.printLines(table(['ID', 'STATE', 'LAST SEEN', 'COUNT', 'CH', 'CODE', 'WHAT', 'ACCOUNT'],
+          list.map(g => [g.id, g.state, g.last_seen, g.count, g.ch, g.code ?? '-', g.template, g.account_id ?? '-']), { width: ctx.width, color: ctx.color, flex: 6 }));
+        if (reply.next_before_id !== null) ctx.print(`older: --before-id ${clean(reply.next_before_id)}`);
+      });
+    },
+  },
+  {
+    name: 'errors show', args: ['id'], summary: 'one error group with its recent samples (admin)',
+    example: 'mailmanager errors show 12',
+    async run(ctx, [id]) {
+      const r = await ctx.client.request('GET', `/diagnose/errors/${enc(id)}`);
+      out(ctx, r.json, () => printErrorGroup(ctx, field<ErrorGroupView>(r.json, 'error_group', 'object')));
+    },
+  },
+  {
+    name: 'errors ack', args: ['id'], summary: 'acknowledge an error group: seen, being looked at (admin; audited)',
+    example: 'mailmanager errors ack 12',
+    async run(ctx, [id]) {
+      const r = await ctx.client.request('PATCH', `/diagnose/errors/${enc(id)}`, { body: { state: 'acknowledged' } });
+      out(ctx, r.json, () => ctx.print(`error group ${clean(field<ErrorGroupView>(r.json, 'error_group', 'object').id)} acknowledged`));
+    },
+  },
+  {
+    name: 'errors resolve', args: ['id'], summary: 'resolve an error group; it reopens if the error happens again (admin; audited)',
+    example: 'mailmanager errors resolve 12',
+    async run(ctx, [id]) {
+      const r = await ctx.client.request('PATCH', `/diagnose/errors/${enc(id)}`, { body: { state: 'resolved' } });
+      out(ctx, r.json, () => ctx.print(`error group ${clean(field<ErrorGroupView>(r.json, 'error_group', 'object').id)} resolved`));
+    },
+  },
+  {
+    name: 'errors export', args: [], summary: 'every visible error group with its samples as NDJSON (admin; audited); -o writes a file',
+    example: 'mailmanager errors export -o errors.ndjson',
+    options: { output: { type: 'string', short: 'o', arg: 'file', desc: 'write the NDJSON to this file' } },
+    async run(ctx, _pos, v) {
+      const r = await ctx.client.request('GET', '/diagnose/errors/export', { binary: true });
+      const bytes = r.bytes ?? new Uint8Array();
+      const file = str(v, 'output');
+      if (file) {
+        try { ctx.io.writeFile(file, bytes); } catch { throw new CliError(EXIT.usage, 'cannot write the -o file'); }
+        ctx.io.stderr.write(`wrote ${bytes.length} bytes\n`);
+      } else {
+        ctx.io.stdout.write(bytes);
       }
     },
   },

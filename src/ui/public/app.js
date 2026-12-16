@@ -34,7 +34,7 @@ function showError(e) {
   if (e instanceof ApiError && e.sessionExpired) {
     set($('errortext'), 'Session expired — reload. ', button('Reload', () => location.reload()));
   } else if (e instanceof ApiError) {
-    set($('errortext'), h('code', {}, e.code), ` ${e.message}`);
+    set($('errortext'), h('code', {}, e.code), ` ${e.message}`, e.requestId ? h('span', { class: 'muted small' }, ' request id ', h('code', {}, e.requestId)) : null);
   } else {
     set($('errortext'), e instanceof Error ? e.message : String(e));
   }
@@ -113,6 +113,26 @@ async function render() {
     if (seq === renderSeq) showError(e);
   }
 }
+
+// The page's own script errors go to the server's error log (POST /client-errors): the class name, the UI file,
+// line / column and the page only — never the message or the stack (they can carry what the page showed).
+let reported = 0;
+function reportClientError(kind, err, filename, line, column) {
+  if (reported >= 20) return; // per page load; the server has its own quota
+  reported++;
+  const name = err && typeof err.name === 'string' && /^[A-Za-z][A-Za-z0-9]{0,39}$/.test(err.name) ? err.name : 'Error';
+  const m = typeof filename === 'string' ? /\/ui\/assets\/([a-z][a-z0-9-]{0,40}\.js)(?:[?#]|$)/.exec(filename) : null;
+  const page = parseHash(location.hash).page;
+  const body = { name, kind, file: m ? m[1] : null, line: Number.isInteger(line) ? line : null, column: Number.isInteger(column) ? column : null, page: /^[a-z][a-z-]{0,30}$/.test(page) ? page : null };
+  if (err instanceof ApiError && err.requestId && /^[A-Za-z0-9._:-]{8,64}$/.test(err.requestId)) body.request_id = err.requestId;
+  api.post('/client-errors', body).catch(() => { /* never report the report */ });
+}
+window.addEventListener('error', e => reportClientError('error', e.error, e.filename, e.lineno, e.colno));
+window.addEventListener('unhandledrejection', e => {
+  // an API refusal shown to the user is not a script error
+  if (e.reason instanceof ApiError) return;
+  reportClientError('unhandledrejection', e.reason, null, null, null);
+});
 
 async function start() {
   $('errorclose').addEventListener('click', clearError);

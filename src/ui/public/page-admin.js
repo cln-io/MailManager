@@ -2,7 +2,7 @@
 // (keyset before_id) and the paste-safe diagnose report.
 import { accountPath, api, query } from '/ui/assets/api.js';
 import { badge, button, h, loading, set, table } from '/ui/assets/dom.js';
-import { formatTime, hasRole } from '/ui/assets/route.js';
+import { formatBytes, formatTime, hasRole } from '/ui/assets/route.js';
 
 const PAGE = 50;
 
@@ -82,6 +82,8 @@ export async function diagnosePage(view, _route, ctx) {
     } catch { set(copied, ' copy failed (clipboard not available)'); }
   };
   const findings = report.findings || [];
+  const errorsPanel = h('div', {}, loading());
+  const storagePanel = h('div', {}, loading());
   set(view,
     h('h1', {}, 'Diagnose'),
     h('p', {}, button('Copy report', copy, { class: 'primary' }), copied, h('span', { class: 'muted small' }, ' The report is paste-safe: no host names, user names, addresses or secrets.')),
@@ -93,6 +95,52 @@ export async function diagnosePage(view, _route, ctx) {
       { label: 'What', cell: f => f.message },
       { label: 'Fix', cell: f => f.fix },
     ], findings, 'No findings.'),
+    h('h2', {}, 'Errors'),
+    errorsPanel,
+    h('h2', {}, 'Storage'),
+    storagePanel,
     h('h2', {}, 'Report'),
     Object.entries(report).filter(([k]) => k !== 'findings').map(([k, v]) => section(k, v)));
+  await Promise.all([loadErrors(errorsPanel, ctx), loadStorage(storagePanel, ctx)]);
+}
+
+const stateKind = { open: 'bad', acknowledged: 'warn', resolved: 'on' };
+
+/** The error log (GET /diagnose/errors): open and acknowledged groups, with Acknowledge / Resolve. */
+async function loadErrors(panel, ctx) {
+  const r = await api.get(`/diagnose/errors${query({ limit: PAGE })}`);
+  if (!ctx.current()) return;
+  const setState = (g, state) => async () => {
+    try {
+      await api.patch(`/diagnose/errors/${g.id}`, { state });
+      await loadErrors(panel, ctx);
+    } catch (e) { ctx.showError(e); }
+  };
+  const groups = (r.groups || []).filter(g => g.state !== 'resolved');
+  const c = r.counts || {};
+  set(panel,
+    h('p', { class: 'muted small' }, `${c.open || 0} open · ${c.acknowledged || 0} acknowledged · ${c.resolved || 0} resolved. One row per distinct error; a resolved one reopens when it happens again.`),
+    table([
+      { label: 'State', cell: g => badge(g.state, stateKind[g.state] || '') },
+      { label: 'Last seen', cell: g => formatTime(g.last_seen) },
+      { label: 'Count', cell: g => String(g.count) },
+      { label: 'Where', cell: g => h('span', {}, h('code', {}, g.ch), g.code ? h('code', {}, ` ${g.code}`) : '') },
+      { label: 'What', cell: g => g.template },
+      { label: 'Account', cell: g => g.account_id || '—' },
+      { label: 'Request', cell: g => (g.last_request_id ? h('code', {}, g.last_request_id) : '') },
+      { label: '', cell: g => h('span', {}, g.state === 'open' ? button('Acknowledge', setState(g, 'acknowledged')) : null, ' ', button('Resolve', setState(g, 'resolved'))) },
+    ], groups, 'No open errors.'));
+}
+
+/** Per-file sizes (GET /diagnose/storage, without the page check). */
+async function loadStorage(panel, ctx) {
+  const r = await api.get('/diagnose/storage?quick_check=false');
+  if (!ctx.current()) return;
+  set(panel, table([
+    { label: 'File', cell: f => h('code', {}, f.file) },
+    { label: 'Size', cell: f => (f.file_bytes === null ? 'memory' : formatBytes(f.file_bytes)) },
+    { label: 'WAL', cell: f => formatBytes(f.wal_bytes || 0) },
+    { label: 'Free pages', cell: f => String(f.freelist_count ?? '') },
+    { label: 'Schema', cell: f => `${f.schema_version}/${f.schema_current}` },
+  ], r.files || [], 'No database files.'));
 }

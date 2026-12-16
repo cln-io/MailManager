@@ -7,7 +7,8 @@
  *   X-Authentik-* headers, then removes them and any Authorization header) · UI configuration check (503 with
  *   uiErrors) · Host allow list (403) · proxy secret required (401) ·
  *     GET /ui/ (the HTML shell) · GET /ui/assets/<file> (fixed allow list, held in memory) · GET /ui/me ·
- *     ALL /ui/api/v1/* = cross-site check on every non-GET (403) → THE /api/v1 router (createApiRouter) with the
+ *     ALL /ui/api/v1/* = cross-site check on every non-GET (403) → POST /ui/api/v1/client-errors (any signed-in
+ *     user, src/diagnose/client-errors.ts) → THE /api/v1 router (createApiRouter) with the
  *     forward-auth authenticator (uiAuthGate) in place of the bearer gate ·
  *   JSON 404.
  *
@@ -21,6 +22,7 @@ import { accessLog, asyncRoute, expressErrorHandler, hostGate, principalOf, refu
 import { log } from '../log.js';
 import { MailError, type Deps } from '../types.js';
 import { captureForwardAuth, requireProxySecret, uiAuthGate } from './gate.js';
+import { registerClientErrors } from '../diagnose/client-errors.js';
 
 export const UI_PREFIX = '/ui';
 export const UI_CSRF_HEADER = 'x-requested-with';
@@ -145,6 +147,8 @@ export function registerUi(app: Application, deps: Deps, opts: UiOptions = {}): 
 
   router.use('/api/v1', (_req, res, next) => { res.setHeader('Cache-Control', 'no-store'); next(); });
   router.use('/api/v1', csrfGate(config.api.publicUrl));
+  // the UI's own script errors into the error log (closed fields only, tiny quota; src/diagnose/client-errors.ts)
+  registerClientErrors(router, deps, UI_ASSETS, uiAuthGate(config.auth), opts.now);
   router.use('/api/v1', createApiRouter(deps, { now: opts.now, authenticate: uiAuthGate(config.auth) }));
 
   router.use((_req, res) => {

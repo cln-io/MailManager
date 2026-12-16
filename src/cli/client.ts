@@ -111,10 +111,12 @@ export function createClient(base: string, token: string | null, io: ClientIo, v
       if (!res.ok) {
         let parsed: unknown = null;
         try { parsed = JSON.parse(await res.text()); } catch { /* not JSON */ }
-        const p = parsed as { error?: unknown; message?: unknown; retryable?: unknown } | null;
+        const p = parsed as { error?: unknown; message?: unknown; retryable?: unknown; request_id?: unknown } | null;
         if (p && typeof p.error === 'string' && CODE_RE.test(p.error)) {
           const msg = typeof p.message === 'string' ? p.message : '';
-          throw new CliError(EXIT.api, `${p.error} — ${msg || `HTTP ${res.status}`}`, p.retryable === true ? 'retryable: the same request may succeed later' : undefined);
+          // the request id finds the server's log lines of this call (mailmanager logs history --request-id …)
+          const rid = typeof p.request_id === 'string' && /^[A-Za-z0-9._:-]{8,64}$/.test(p.request_id) ? ` (request ${p.request_id})` : '';
+          throw new CliError(EXIT.api, `${p.error} — ${msg || `HTTP ${res.status}`}${rid}`, p.retryable === true ? 'retryable: the same request may succeed later' : undefined);
         }
         throw new CliError(EXIT.api, `http_${res.status} — the server answered without an error body (wrong --url, or a proxy in between?)`);
       }

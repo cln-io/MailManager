@@ -249,6 +249,35 @@ describe('every CLI command against the real app', () => {
     expect(a.json.entries.every((e: { action: string }) => e.action === 'message.move')).toBe(true);
   });
 
+  it('logs history, errors list / show / ack / resolve / export', async () => {
+    const missing = await cli(['accounts', 'get', 'nope', '--json']);
+    expect(missing.code).not.toBe(0);
+    const rid = /req-[0-9a-f]{16}/.exec(missing.err)?.[0] ?? (h.deps.diag!.flush(), String(h.deps.diag!.db.prepare("SELECT request_id FROM log_lines WHERE request_id IS NOT NULL ORDER BY id DESC LIMIT 1").get()!.request_id));
+    await both(['logs', 'history', '--request-id', rid], rid);
+    const hist = await cli(['logs', 'history', '--request-id', rid, '--json']);
+    expect(hist.json.lines.every((l: { request_id: string }) => l.request_id === rid)).toBe(true);
+    await both(['logs', 'history', '--limit', '1'], /older: --before-id \d+/);
+    const ring = await cli(['logs', '--request-id', rid, '--json']);
+    expect(ring.json.lines.every((l: { request_id: string }) => l.request_id === rid)).toBe(true);
+
+    h.deps.diag!.errorLog.record({ level: 'warn', ch: 'mail', code: 'timeout', template: 'mailbox call failed', frame: null, account_id: 'soc', request_id: rid, run_id: null, fields: { op: 'listFolders' }, at: new Date().toISOString() });
+    h.deps.diag!.flush();
+    const list = await cli(['errors', 'list', '--json']);
+    const g = list.json.groups.find((x: { template: string }) => x.template === 'mailbox call failed');
+    expect(g).toBeTruthy();
+    await both(['errors', 'list', '--state', 'open'], 'mailbox call failed');
+    await both(['errors', 'show', String(g.id)], 'op=listFolders');
+    expect((await cli(['errors', 'show', String(g.id), '--json'])).json.error_group.samples).toHaveLength(1);
+    await both(['errors', 'ack', String(g.id)], `error group ${g.id} acknowledged`);
+    expect((await cli(['errors', 'resolve', String(g.id), '--json'])).json.error_group.state).toBe('resolved');
+    await both(['errors', 'resolve', String(g.id)], 'resolved');
+    const file = path.join(dir, 'errors.ndjson');
+    const exp = await cli(['errors', 'export', '-o', file]);
+    expect(exp.code).toBe(0);
+    expect(fs.readFileSync(file, 'utf8').trim().split('\n').map(l => JSON.parse(l).id)).toContain(g.id);
+    expect((await cli(['errors', 'export'])).bytes.toString()).toContain('mailbox call failed');
+  });
+
   it('pgp: accounts pgp, messages get --decrypt (full and partial), messages decrypted', async () => {
     const key = await testKey('ecc', 'cli');
     const saved = h;

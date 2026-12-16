@@ -47,7 +47,12 @@ create|update|delete`) ask `[y/N]` on a terminal; without a terminal they refuse
 | `status` | `mailmanager status` |
 | `whoami` | `mailmanager whoami` |
 | `diagnose` | `mailmanager diagnose` |
-| `logs [--level L] [--ch C] [--since T] [--limit N] [--follow]` | `mailmanager logs --level warn --follow` |
+| `logs [--level L] [--ch C] [--since T] [--request-id ID] [--run-id ID] [--limit N] [--follow]` | `mailmanager logs --level warn --follow` |
+| `logs history [--level] [--ch] [--account] [--request-id] [--run-id] [--since] [--until] [--grep TEXT] [--limit] [--before-id]` | `mailmanager logs history --request-id req-0123456789abcdef` |
+| `errors list [--state] [--ch] [--account] [--since] [--limit] [--before-id]` | `mailmanager errors list --state open` |
+| `errors show <id>` | `mailmanager errors show 12` |
+| `errors ack <id>` / `errors resolve <id>` | `mailmanager errors resolve 12` |
+| `errors export [-o file]` | `mailmanager errors export -o errors.ndjson` |
 | `accounts list` | `mailmanager accounts list` |
 | `accounts get <id>` | `mailmanager accounts get soc` |
 | `accounts pgp <id>` | `mailmanager accounts pgp soc` |

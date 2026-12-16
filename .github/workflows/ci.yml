@@ -69,7 +69,8 @@ jobs:
     if: github.ref == 'refs/heads/main' && github.actor == github.repository_owner
     needs: [check, integration]
     strategy:
-      fail-fast: true
+      # each architecture reports on its own (one failing leg does not cancel the other)
+      fail-fast: false
       matrix:
         include:
           - arch: amd64
