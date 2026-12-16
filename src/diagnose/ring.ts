@@ -30,6 +30,9 @@ export interface RingQuery {
   ch?: string;
   /** ISO time: only lines at or after it. */
   since?: string;
+  /** Only lines of this HTTP request / background run. */
+  request_id?: string;
+  run_id?: string;
   /** Only lines with seq above this (follow mode). */
   after?: number;
   /** 1..1000, default 200. Without `after` the NEWEST lines are returned; with `after` the oldest after it. */
@@ -77,6 +80,8 @@ export class LogRing {
       if (LEVELS[e.rec.level] < min) continue;
       if (q.ch && e.rec.ch !== q.ch) continue;
       if (q.since && String(e.rec.t) < q.since) continue;
+      if (q.request_id && e.rec.request_id !== q.request_id) continue;
+      if (q.run_id && e.rec.run_id !== q.run_id) continue;
       out.push(e);
     }
     const truncated = out.length > limit;

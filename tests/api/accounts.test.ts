@@ -77,7 +77,7 @@ describe('a restricted admin (account allow list)', () => {
       await ra.patch('/api/v1/accounts/soc', { tls: 'starttls' }),
     ]) {
       expect(r.status).toBe(403);
-      expect(r.body).toEqual({ error: 'forbidden', message: 'creating an account or changing where it connects needs an admin without an account restriction', retryable: false });
+      expect(r.body).toEqual({ error: 'forbidden', message: 'creating an account or changing where it connects needs an admin without an account restriction', retryable: false, request_id: expect.stringMatching(/^req-[0-9a-f]{16}$/) });
     }
     expect(h.deps.accounts.get('soc')).toMatchObject({ host: 'imap.example.test', username: 'soc@example.test' });
   });

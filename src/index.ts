@@ -12,6 +12,7 @@ import { log, setLogLevel } from './log.js';
 import { closeDatabases } from './db.js';
 import { openStorage, pruneAll } from './storage/boot.js';
 import { buildInfo } from './build-info.js';
+import { createDiagRuntime, logBootLine } from './diagnose/runtime.js';
 import { createAccountStore } from './store/accounts.js';
 import { createAuditLog } from './store/audit.js';
 import { createRuleStore } from './rules/store.js';
@@ -44,6 +45,11 @@ const prune = (): void => {
   } catch (e) { log.db.error('deleted-account sweep failed', { error: e instanceof Error ? e.name : 'error' }); }
 };
 
+// log history, error log, restart marker and crash hook (src/diagnose/runtime.ts); the boot line says how the
+// previous run ended
+const diag = createDiagRuntime(dbs.diag, { logHistory: config.logHistory, build: buildInfo(), processRun: true });
+logBootLine(diag);
+
 const accounts = createAccountStore(db, undefined, { history: dbs.history, diag: dbs.diag });
 prune();
 const audit = createAuditLog(dbs.audit, Date.now, { maxRows: config.auditMaxRows, minKeepHours: config.auditMinKeepHours, hardMaxRows: config.auditHardMaxRows });
@@ -53,7 +59,7 @@ const engine: RuleEngine | null = config.rules.enabled && !config.errors.length 
 // webhooks: store + sender always (REST + explicit test); watcher + outbox loop only with MAILMANAGER_WEBHOOKS_ENABLED
 const webhooks = createWebhookRuntime({ config, db, accounts, mail });
 if (config.errors.length) webhooks.watcher = null;
-const deps: Deps = { config, db, dbs, accounts, rules, audit, mail, engine, webhooks };
+const deps: Deps = { config, db, dbs, accounts, rules, audit, mail, engine, webhooks, diag };
 const { app, close } = createApp(deps);
 
 const sources = configSources.get(config);
@@ -108,11 +114,18 @@ function shutdown(signal: string): void {
       } catch (e) {
         log.app.error('shutdown step failed', { error: e instanceof Error ? e.name : 'error' });
       }
+      log.app.info('shutdown complete', { signal, uptime_s: Math.round(process.uptime()) });
+      diag.stop(signal);
       closeDatabases(dbs);
       process.exit(0);
     })();
   });
-  setTimeout(() => process.exit(1), 10_000).unref();
+  setTimeout(() => {
+    // the run stays `running`: the next start reports it as not stopped cleanly
+    log.app.error('shutdown timed out; exiting', { signal, timeout_ms: 10_000 });
+    diag.flush();
+    process.exit(1);
+  }, 10_000).unref();
 }
 process.on('SIGTERM', () => shutdown('SIGTERM'));
 process.on('SIGINT', () => shutdown('SIGINT'));

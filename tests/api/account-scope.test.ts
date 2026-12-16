@@ -22,6 +22,7 @@ let mid = '';
 let rid = 0;
 let wid = 0;
 let did = 0;
+let eid = 0;
 const HR_HOOK_PATH = 'hr-hook-path-zz';
 
 beforeAll(async () => {
@@ -39,6 +40,12 @@ beforeAll(async () => {
   hooks.recordArrivals('hr', 'INBOX', [wid], [{ uidvalidity: ref.uidvalidity, uid: ref.uid, received_at: null, size: 10 }], ref.uidvalidity, ref.uid);
   did = hooks.listDeliveries('hr', { limit: 1 }).deliveries[0].id;
   hooks.markFailed(did, 'too_many_attempts', 500, null, new Date().toISOString(), 'http_5xx');
+  // an error group of hr (and one of soc)
+  const occ = (account: string, template: string) => ({ level: 'warn' as const, ch: 'mail', code: 'mailbox_unavailable', template, frame: null, account_id: account, request_id: null, run_id: null, fields: { account }, at: new Date().toISOString() });
+  h.deps.diag!.errorLog.record(occ('hr', 'hr mailbox call failed'));
+  h.deps.diag!.errorLog.record(occ('soc', 'soc mailbox call failed'));
+  h.deps.diag!.flush();
+  eid = h.deps.diag!.db.prepare("SELECT id FROM error_groups WHERE account_id = 'hr'").get()!.id as number;
 });
 afterAll(async () => { await h.close(); });
 
@@ -90,6 +97,12 @@ const CASES: Case[] = [
   { method: 'post', path: () => '/diagnose/storage/diag/vacuum', keys: ['scopedAdmin'] },
   { method: 'post', path: () => '/diagnose/storage/diag/checkpoint', keys: ['scopedAdmin'] },
   { method: 'post', path: () => '/diagnose/storage/config/backup', keys: ['scopedAdmin'] },
+  { method: 'get', path: () => '/diagnose/logs/history', keys: ['scopedAdmin'] },
+  { method: 'get', path: () => '/diagnose/logs/history?account=hr', keys: ['scopedAdmin'] },
+  { method: 'delete', path: () => '/diagnose/errors?state=all', keys: ['scopedAdmin'] },
+  // the error log is scoped like audit: another account's group is "not found"
+  { method: 'get', path: () => `/diagnose/errors/${eid}`, keys: ['scopedAdmin'] },
+  { method: 'patch', path: () => `/diagnose/errors/${eid}`, body: { state: 'resolved' }, keys: ['scopedAdmin'] },
 ];
 
 function send(c: Case, key: ApiKeyKind): request.Test {
@@ -100,10 +113,10 @@ function send(c: Case, key: ApiKeyKind): request.Test {
 describe('REST: a restricted key against another account', () => {
   for (const c of CASES) {
     for (const key of c.keys) {
-      it(`${c.method.toUpperCase()} ${c.path().replace(mid || '\u0000', ':mid').replace(/\/rules\/\d+/, '/rules/:rid').replace(/\/webhooks\/\d+/, '/webhooks/:wid').replace(/\/webhook-deliveries\/\d+/, '/webhook-deliveries/:did')} as ${key}`, async () => {
+      it(`${c.method.toUpperCase()} ${c.path().replace(mid || '\u0000', ':mid').replace(/\/rules\/\d+/, '/rules/:rid').replace(/\/webhooks\/\d+/, '/webhooks/:wid').replace(/\/webhook-deliveries\/\d+/, '/webhook-deliveries/:did').replace(/\/errors\/\d+/, '/errors/:eid')} as ${key}`, async () => {
         const r = await send(c, key);
         expect([403, 404]).toContain(r.status);
-        expect(['forbidden', 'account_not_found']).toContain(r.body.error);
+        expect(['forbidden', 'account_not_found', 'not_found']).toContain(r.body.error);
         expect(r.text).not.toContain(HR_SECRET_SUBJECT);
         expect(r.text).not.toContain(HR_NAME);
         expect(r.text).not.toContain(HR_HOOK_PATH);
@@ -134,6 +147,15 @@ describe('REST: a restricted key against another account', () => {
     const audit = await request(h.url).get('/api/v1/audit').set('Host', HOST).set('Authorization', `Bearer ${h.apiKey('scopedAdmin')}`);
     expect(audit.status).toBe(200);
     expect(audit.body.entries.every((e: { account_id: string | null }) => e.account_id === 'soc')).toBe(true);
+    const errs = await request(h.url).get('/api/v1/diagnose/errors').set('Host', HOST).set('Authorization', `Bearer ${h.apiKey('scopedAdmin')}`);
+    expect(errs.status).toBe(200);
+    expect(errs.body.groups.map((g: { account_id: string }) => g.account_id)).toEqual(['soc']);
+    const exp = await request(h.url).get('/api/v1/diagnose/errors/export').set('Host', HOST).set('Authorization', `Bearer ${h.apiKey('scopedAdmin')}`);
+    expect(exp.status).toBe(200);
+    expect(exp.text).not.toContain('hr mailbox');
+    expect(exp.text).toContain('soc mailbox');
+    // the hr group is untouched
+    expect(h.deps.diag!.db.prepare('SELECT state FROM error_groups WHERE id = ?').get(eid)).toEqual({ state: 'open' });
   });
 });
 

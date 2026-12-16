@@ -74,7 +74,7 @@ const first = (v: unknown): string | undefined => {
   return typeof x === 'string' ? x : undefined;
 };
 
-/** Parses `level`, `ch`, `since` (ISO time), `after` (sequence number), `limit` (1..1000); throws invalid_argument. */
+/** Parses `level`, `ch`, `since` (ISO time), `request_id`, `run_id`, `after` (sequence number), `limit` (1..1000); throws invalid_argument. */
 export function parseLogsQuery(q: Record<string, unknown>): RingQuery {
   const out: RingQuery = {};
   const level = first(q.level);
@@ -92,6 +92,12 @@ export function parseLogsQuery(q: Record<string, unknown>): RingQuery {
     const t = Date.parse(since);
     if (Number.isNaN(t)) throw new MailError('invalid_argument', 'since must be an ISO 8601 time.');
     out.since = new Date(t).toISOString();
+  }
+  for (const k of ['request_id', 'run_id'] as const) {
+    const v = first(q[k]);
+    if (v === undefined || v === '') continue;
+    if (!/^[A-Za-z0-9._:-]{1,64}$/.test(v)) throw new MailError('invalid_argument', `${k} is not valid.`);
+    out[k] = v;
   }
   const after = first(q.after);
   if (after !== undefined && after !== '') {

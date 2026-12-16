@@ -15,6 +15,7 @@ import { DatabaseSync } from 'node:sqlite';
 import {
   CAP_CHECK_EVERY, capTable, CONFIG_BOUNDED_TABLES, createCapGuard, DEFAULT_AUDIT_MAX_ROWS, defaultAuditHardMaxRows, DEFAULT_RULE_RUNS_MAX_ROWS, DEFAULT_WEBHOOK_DELIVERIES_MAX_ROWS,
   closeDatabases, DB_NAMES, DB_SCHEMAS, DB_TABLES, ERROR_GROUPS_MAX_ROWS, ERROR_SAMPLES_MAX_ROWS, IMAP_TRACE_EVENTS_MAX_ROWS, IMAP_TRACES_MAX_ROWS,
+  DEFAULT_LOG_HISTORY_DAYS, DEFAULT_LOG_HISTORY_MAX_BYTES, DEFAULT_LOG_HISTORY_MAX_LINES, ERROR_SAMPLES_PER_GROUP,
   openDatabases, openDb, PROCESS_RUNS_MAX_ROWS, PRUNE_SCOPE, PRUNED_TABLES, pruneOld, resetAuditFloorBreach, WEBHOOK_OPEN_SQL, WEBHOOK_TERMINAL_SQL,
   type PrunedTable,
 } from '../src/db.js';
@@ -22,6 +23,9 @@ import { createRuleStore, RUN_MESSAGE_ID_MAX, RUN_SUBJECT_MAX } from '../src/rul
 import { MAX_ACTIONS } from '../src/rules/schema.js';
 import { ACTOR_MAX, AUDIT_ACTIONS, createAuditLog } from '../src/store/audit.js';
 import { buildDiagnoseReport } from '../src/diagnose/report.js';
+import { createLogStore } from '../src/diagnose/log-store.js';
+import { createErrorLog } from '../src/diagnose/error-log.js';
+import { startProcessRun } from '../src/diagnose/process-runs.js';
 import { createWebhookStore, MAX_WEBHOOKS_PER_ACCOUNT } from '../src/webhooks/store.js';
 import { WEBHOOK_URL_MAX } from '../src/webhooks/url.js';
 import { makeConfig, makeDeps } from './diagnose/fixtures.js';
@@ -35,6 +39,8 @@ const CEILING_BYTES = 5 * 1024 * 1024; // measured 4.03 MiB (2026-12-16) with ev
 /** The same at the default caps, per file (docs/SCOPE.md §9). */
 const HISTORY_CEILING_BYTES = 3.5 * 1024 * 1024; // measured 2.55 MiB (2026-12-16)
 const AUDIT_CEILING_BYTES = 2.5 * 1024 * 1024; // measured 1.82 MiB (2026-12-16)
+/** diag.db filled to every cap with every row at its maximum (log lines at the 8 KiB cut, error samples at 2 KiB). */
+const DIAG_CEILING_BYTES = 32 * 1024 * 1024;
 /** Hard per-row bounds (payload bytes of every column), from the clips and the rule schema's limits. */
 const AUDIT_ROW_MAX_BYTES = 2 * 1024;
 const RULE_RUN_ROW_MAX_BYTES = 24 * 1024;
@@ -262,6 +268,14 @@ describe('guard: no decision reads a pruned table', () => {
     'src/store/audit.ts#listAudit': { n: 1, why: 'listing (REST / MCP / CLI / UI audit)' },
     'src/store/audit.ts#createAuditLog': { n: 2, why: 'the two fold lookups: compact the view itself, decide nothing else' },
     'src/webhooks/store.ts#listDeliveries': { n: 1, why: 'listing (webhook deliveries)' },
+    'src/diagnose/log-store.ts#queryLogHistory': { n: 1, why: 'listing (GET /diagnose/logs/history, doctor, bundle)' },
+    'src/diagnose/error-log.ts#createErrorLog': { n: 2, why: 'compacts the view itself: the group of a fingerprint (a pruned group is simply started again) and the sample trim' },
+    'src/diagnose/error-log.ts#listErrorGroups': { n: 1, why: 'listing (errors list / export)' },
+    'src/diagnose/error-log.ts#getErrorGroup': { n: 2, why: 'listing (one group + its samples)' },
+    'src/diagnose/error-log.ts#setErrorState': { n: 1, why: 'reads back the group it just changed for the reply' },
+    'src/diagnose/error-log.ts#errorCounts': { n: 1, why: 'reporting: groups per state' },
+    'src/diagnose/process-runs.ts#startProcessRun': { n: 1, why: 'reporting: how the previous run ended, for the boot line' },
+    'src/diagnose/process-runs.ts#listProcessRuns': { n: 1, why: 'listing (state, bundle, doctor)' },
     'src/webhooks/store.ts#createWebhookStore': { n: 3, why: 'REST: one delivery by id (show; retry of a FAILED row — gone = 404 / conflict); reporting: counts by status, dropped rows per webhook (diagnose)' },
   };
   /** webhook_deliveries reads that select open rows only: the sender's / watcher's decisions. */
@@ -500,6 +514,42 @@ describe('file size', () => {
     expect(sizes.history).toBeLessThan(HISTORY_CEILING_BYTES);
     expect(sizes.audit).toBeLessThan(AUDIT_CEILING_BYTES);
     closeDatabases(dbs);
+  });
+});
+
+describe('diag.db: the true worst case (docs/SCOPE.md §9)', () => {
+  it('log lines, error groups + samples and process runs filled past every cap with maximal rows stay under DIAG_CEILING_BYTES', () => {
+    const path = join(dir, 'diag-worst.db');
+    const db = openDb(path, 'diag');
+    const bounds = { maxLines: DEFAULT_LOG_HISTORY_MAX_LINES, days: DEFAULT_LOG_HISTORY_DAYS, maxBytes: DEFAULT_LOG_HISTORY_MAX_BYTES };
+    const lines = createLogStore(db, bounds, { flushMs: 3_600_000, maxQueue: 1_000_000 });
+    const big = 'x'.repeat(7800); // just under the 8 KiB cut: stored whole
+    for (let i = 0; i < 2 * DEFAULT_LOG_HISTORY_MAX_LINES; i++) {
+      lines.push({ t: new Date().toISOString(), level: 'warn', ch: 'mail', msg: 'mailbox call failed', account: 'soc', request_id: `req-${String(i).padStart(16, '0')}`, run_id: 'run-aaaaaaaaaaaa', code: 'mailbox_unavailable', pad: big });
+      if (i % 2000 === 1999) lines.flush();
+    }
+    lines.flush();
+    const errors = createErrorLog(db, { version: 'v'.repeat(60), flushMs: 3_600_000 });
+    for (let g = 0; g < ERROR_GROUPS_MAX_ROWS + 100; g++) {
+      for (let k = 0; k < ERROR_SAMPLES_PER_GROUP + 3; k++) {
+        errors.push({ t: new Date().toISOString(), level: 'error', ch: 'mail', msg: `distinct failure ${'z'.repeat(250)} kind-${String.fromCharCode(97 + (g % 26))}${String.fromCharCode(97 + Math.floor(g / 26) % 26)}`, account: 'soc', code: 'internal', pad: 'p'.repeat(4000) });
+      }
+      if (g % 100 === 99) errors.flush();
+    }
+    errors.flush();
+    for (let i = 0; i < PROCESS_RUNS_MAX_ROWS + 50; i++) startProcessRun(db, { version: 'v'.repeat(60), git_sha: 'f'.repeat(40) }).end('stopped', 'SIGTERM');
+    pruneOld(db, { days: 30, auditMaxRows: 0, ruleRunsMaxRows: 0, logHistory: bounds });
+    const count = (t: string): number => Number((db.prepare(`SELECT COUNT(*) AS n FROM ${t}`).get() as { n: number }).n);
+    const logBytes = Number((db.prepare('SELECT SUM(bytes) AS n FROM log_lines').get() as { n: number }).n);
+    expect(logBytes).toBeLessThanOrEqual(DEFAULT_LOG_HISTORY_MAX_BYTES);
+    expect(count('log_lines')).toBeLessThanOrEqual(DEFAULT_LOG_HISTORY_MAX_LINES);
+    expect(count('error_groups')).toBeLessThanOrEqual(ERROR_GROUPS_MAX_ROWS);
+    expect(count('error_samples')).toBeLessThanOrEqual(ERROR_SAMPLES_MAX_ROWS);
+    expect(count('process_runs')).toBeLessThanOrEqual(PROCESS_RUNS_MAX_ROWS);
+    const bytes = fileBytes(db);
+    process.stdout.write(`db-size: diag.db at every cap with maximal rows: ${bytes} bytes (${(bytes / 1_048_576).toFixed(1)} MiB; log_lines ${count('log_lines')} rows / ${logBytes} line bytes, error_groups ${count('error_groups')}, error_samples ${count('error_samples')})\n`);
+    expect(bytes).toBeLessThan(DIAG_CEILING_BYTES);
+    db.close();
   });
 });
 

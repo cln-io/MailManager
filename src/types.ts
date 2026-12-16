@@ -922,6 +922,8 @@ export interface AuditEntry {
   count: number;
   /** Time of the latest folded event (null = count 1). */
   last_at: string | null;
+  /** The HTTP request id (X-Request-Id) or background run id of the row's first event; null when none. */
+  request_id: string | null;
 }
 
 export interface AuditLog {
@@ -954,4 +956,6 @@ export interface Deps {
   engine: RuleEngine | null;
   /** Webhook store, sender and watcher; absent = built on demand over `db` (src/webhooks/index.ts webhooksOf). */
   webhooks?: WebhookRuntime;
+  /** Log history, error log, restart marker (src/diagnose/runtime.ts); absent = none (diagnose answers without them). */
+  diag?: import('./diagnose/runtime.js').DiagRuntime;
 }

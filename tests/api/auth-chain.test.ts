@@ -51,7 +51,7 @@ describe('the /api auth chain', () => {
       await get('/api/v1/accounts', 'not.a.jwt'),
     ]) {
       expect(r.status).toBe(401);
-      expect(r.body).toEqual({ error: 'unauthorized', message: expect.any(String), retryable: false });
+      expect(r.body).toEqual({ error: 'unauthorized', message: expect.any(String), retryable: false, request_id: expect.stringMatching(/^req-[0-9a-f]{16}$/) });
     }
   });
 
@@ -93,7 +93,7 @@ describe('the /api auth chain', () => {
   });
 
   it('an unknown API path and an unknown path answer the JSON 404 shape', async () => {
-    expect((await get('/api/v1/nope', h.apiKey())).body).toEqual({ error: 'not_found', message: expect.any(String), retryable: false });
+    expect((await get('/api/v1/nope', h.apiKey())).body).toEqual({ error: 'not_found', message: expect.any(String), retryable: false, request_id: expect.stringMatching(/^req-[0-9a-f]{16}$/) });
     expect((await request(h.url).get('/nope')).status).toBe(404);
   });
 

@@ -1,6 +1,7 @@
 /**
  * The HTTP app (docs/SCOPE.md §14), mounted in this order:
- *   stripIdentityHeaders (every path except /ui/*) → GET /healthz (public, says nothing private) → registerUi
+ *   stripIdentityHeaders (every path except /ui/*) → requestIdMiddleware (X-Request-Id in, out and on every log
+ *   line, src/diagnose/context.ts) → GET /healthz (public, says nothing private) → registerUi
  *   (only when MAILMANAGER_UI_ENABLED; its own first layer reads the forward-auth headers behind the proxy secret,
  *   then removes them) → registerMcp (only when MAILMANAGER_MCP_ENABLED) → the /api/v1 router → JSON 404.
  */
@@ -12,6 +13,7 @@ import { API_PREFIX, createApiRouter } from './api/router.js';
 import { expressErrorHandler, sendError } from './api/http.js';
 import { switches } from './api/routes/status.js';
 import { registerUi } from './ui/routes.js';
+import { requestIdMiddleware } from './diagnose/context.js';
 import { MailError, type Deps } from './types.js';
 
 export interface AppOptions {
@@ -35,6 +37,7 @@ export function createApp(deps: Deps, opts: AppOptions = {}): AppHandle {
   app.set('trust proxy', false);
   app.set('query parser', 'simple');
   app.use(stripIdentityHeaders);
+  app.use(requestIdMiddleware);
 
   app.get('/healthz', (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');

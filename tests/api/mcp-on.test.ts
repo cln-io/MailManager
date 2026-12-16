@@ -65,7 +65,8 @@ describe('REST with MCP enabled', () => {
       .replace(/"(created_at|updated_at|received_at|date)":"[^"]*"/g, '"$1":"T"')
       .replace(/"uidvalidity":\d+/g, '"uidvalidity":0')
       .replace(/m_[A-Za-z0-9_-]+/g, 'm_ID')
-      .replace(/<fake-[^>"]+>/g, '<fake>');
+      .replace(/<fake-[^>"]+>/g, '<fake>')
+      .replace(/req-[0-9a-f]{16}/g, 'req-ID');
     expect(norm(await restSnapshot(on))).toBe(norm(await restSnapshot(off)));
   });
 

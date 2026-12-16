@@ -3,7 +3,9 @@
  *
  *   GET  /diagnose                    admin, unrestricted   the report (report.ts)
  *   POST /diagnose/accounts/:id/test  admin                 staged connection test, nothing private added
- *   GET  /diagnose/logs               admin, unrestricted   the in-memory log ring (ring.ts)
+ *   GET  /diagnose/logs               admin, unrestricted   the in-memory log ring (ring.ts); request_id / run_id filters
+ *   GET  /diagnose/logs/history       admin, unrestricted   the persisted log lines in diag.db (history-routes.ts)
+ *   GET|PATCH|DELETE /diagnose/errors…  admin (scoped like audit)  the error log (history-routes.ts)
  *   GET  /diagnose/whoami             any authenticated caller (only the caller's own facts)
  *   GET  /diagnose/storage            admin, unrestricted   per-file facts + PRAGMA quick_check (src/storage/ops.ts)
  *   POST /diagnose/storage/:db/vacuum|checkpoint|backup     admin, unrestricted, audited (storage.*)
@@ -20,6 +22,7 @@ import { asyncRoute, authInfoOf, principalOf, requireRole, sendError } from '../
 import { MailError, type Deps } from '../types.js';
 import { accountTest, diagnoseReport, logs, parseLogsQuery, whoami } from './handlers.js';
 import { installLogRing } from './ring.js';
+import { registerHistoryRoutes } from './history-routes.js';
 import { backupDb, checkpointDb, parseDbName, storageReport, vacuumDb } from '../storage/ops.js';
 import { log } from '../log.js';
 
@@ -49,6 +52,8 @@ export function registerDiagnoseRoutes(router: Router, deps: Deps): void {
       res.json(logs(parseLogsQuery(req.query as Record<string, unknown>)));
     } catch (e) { sendError(res, e); }
   });
+
+  registerHistoryRoutes(router, deps, requireUnrestricted);
 
   router.post('/diagnose/accounts/:id/test', requireRole('admin'), asyncRoute(async (req: Request, res: Response) => {
     const id = String(req.params.id ?? '');

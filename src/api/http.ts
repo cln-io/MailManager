@@ -14,6 +14,7 @@ import type { NextFunction, Request, RequestHandler, Response } from 'express';
 import { z } from 'zod';
 import { hostnameOf } from '../config.js';
 import { callerLogId, log, safe } from '../log.js';
+import { currentRequestId } from '../diagnose/context.js';
 import { isApiKeyBearer, matchApiKey, principalFromClaims, principalMayAccess, roleFromGroups, type RoleRule } from '../auth/principal.js';
 import { TokenError, type TokenVerifier } from '../auth/token.js';
 import { RateLimiter } from '../auth/rate-limit.js';
@@ -21,7 +22,8 @@ import { isMailError, MailError, ROLE_RANK, type AuthConfig, type Config, type E
 
 // ---------------------------------------------------------------- errors
 
-export interface ErrorBody { error: ErrorCode; message: string; retryable: boolean }
+/** `request_id`: the X-Request-Id of this request (also a response header), to find its log lines. */
+export interface ErrorBody { error: ErrorCode; message: string; retryable: boolean; request_id?: string }
 
 const INTERNAL_MESSAGE = 'Internal error; see the service log.';
 
@@ -42,6 +44,8 @@ export function sendError(res: Response, e: unknown): void {
   res.setHeader('Cache-Control', 'no-store');
   if (err.code === 'unauthorized') res.setHeader('WWW-Authenticate', 'Bearer');
   const body: ErrorBody = { error: err.code, message: err.message, retryable: err.retryable };
+  const rid = (res.locals.requestId as string | undefined) ?? currentRequestId();
+  if (rid) body.request_id = rid;
   res.json(body);
 }
 

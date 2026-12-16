@@ -128,7 +128,7 @@ describe('writes', () => {
     const key = h.apiKey('write');
     const r = await authed('post', `/api/v1/accounts/soc/messages/${id}/move`, key).send({ destination: 'Archive' });
     expect(r.status).toBe(403);
-    expect(r.body).toEqual({ error: 'writes_disabled', message: expect.any(String), retryable: false });
+    expect(r.body).toEqual({ error: 'writes_disabled', message: expect.any(String), retryable: false, request_id: expect.stringMatching(/^req-[0-9a-f]{16}$/) });
     expect((await authed('post', '/api/v1/accounts/soc/folders', key).send({ path: 'New' })).body.error).toBe('writes_disabled');
     expect((await authed('post', `/api/v1/accounts/soc/messages/${id}/flags`, key).send({ add: ['\\Seen'] })).body.error).toBe('writes_disabled');
   });

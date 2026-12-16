@@ -21,6 +21,7 @@
  * Logs: account, webhook and delivery ids, UID, attempt, status code, error code, ms. Never the URL, host, query,
  * secret, response body, folder name, subject or address.
  */
+import { withRun } from '../diagnose/context.js';
 import crypto from 'node:crypto';
 import { buildInfo } from '../build-info.js';
 import { log } from '../log.js';
@@ -303,7 +304,7 @@ export function createWebhookSender(deps: WebhookSenderDeps): WebhookSender & { 
 
   function runOnce(): Promise<number> {
     if (current) return current;
-    current = runOnceInner().catch(e => {
+    current = withRun('webhook_send', () => runOnceInner()).catch(e => {
       log.webhooks.error('webhook sender pass failed', { error: e instanceof Error ? e.name : 'error' });
       return 0;
     }).finally(() => { current = null; });

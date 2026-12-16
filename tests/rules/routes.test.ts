@@ -74,7 +74,8 @@ describe('rule routes', () => {
     const hidden = await call('GET', '/accounts/hr/rules');
     const missing = await call('GET', '/accounts/nope/rules');
     expect(hidden.status).toBe(404);
-    expect(hidden.json).toEqual(missing.json);
+    // the same body apart from the per-request id
+    expect({ ...hidden.json, request_id: 'x' }).toEqual({ ...missing.json, request_id: 'x' });
     expect(hidden.json.error).toBe('account_not_found');
     expect((await call('GET', '/accounts/hr/rule-runs')).status).toBe(404);
   });

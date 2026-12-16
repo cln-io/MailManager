@@ -25,6 +25,7 @@
  *
  * Logs: account id, rule id, counts, UIDs, codes — never subjects, addresses or folder names.
  */
+import { withRun } from '../diagnose/context.js';
 import { log } from '../log.js';
 import {
   isMailError, RULES_PRINCIPAL_SUB, type AccountStore, type CallOptions, type Config, type ErrorCode, type MailService,
@@ -311,7 +312,7 @@ export function createRuleEngine(deps: RuleEngineDeps): RuleEngine {
 
   function pollAccount(accountId: string): Promise<number> {
     if (running.has(accountId)) return Promise.resolve(0);
-    const p = doPoll(accountId).catch(e => {
+    const p = withRun('rules', () => doPoll(accountId)).catch(e => {
       // doPoll catches mailbox errors itself; this is a store / programming error.
       log.rules.error('rule poll crashed', { account: accountId, code: codeOf(e) });
       stateOf(accountId).last_code = codeOf(e);

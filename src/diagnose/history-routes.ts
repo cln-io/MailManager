@@ -1,0 +1,145 @@
+/**
+ * Routes over diag.db history (docs/DIAGNOSE.md, docs/API.md): the persisted log lines and the error log.
+ *
+ *   GET    /diagnose/logs/history        admin, unrestricted   log_lines: filters + keyset; format=ndjson
+ *   GET    /diagnose/errors              admin (scoped)        error groups, newest first; keyset before_id
+ *   GET    /diagnose/errors/export       admin (scoped)        every visible group with its samples, NDJSON (audited errors.export)
+ *   GET    /diagnose/errors/:id          admin (scoped)        one group + its samples
+ *   PATCH  /diagnose/errors/:id          admin (scoped)        {state: open|acknowledged|resolved} (audited errors.state)
+ *   DELETE /diagnose/errors?state=resolved|all   admin, unrestricted   purge (audited errors.purge)
+ *
+ * Scoped like the audit log: an admin limited to some accounts sees only groups (and samples) of those accounts, and
+ * only from each account's creation on; groups without an account are for unrestricted admins only.
+ */
+import type { Request, Response, Router } from 'express';
+import { z } from 'zod';
+import { asyncRoute, parseBody, principalOf, requireRole, sendError } from '../api/http.js';
+import { MailError, type Deps, type Principal } from '../types.js';
+import { errorCounts, ERROR_STATES, getErrorGroup, listErrorGroups, parseErrorListQuery, purgeErrorGroups, setErrorState, type ErrorScope } from './error-log.js';
+import { parseLogHistoryQuery, queryLogHistory } from './log-store.js';
+import { callerLogId } from '../log.js';
+
+/** The accounts' creation times (the read-side filter of every per-account diag.db reader). */
+export function accountCreatedAt(deps: Deps): (id: string) => string | null {
+  return id => deps.accounts.get(id)?.created_at ?? null;
+}
+
+export function errorScopeOf(deps: Deps, p: Principal): ErrorScope {
+  if (p.accounts === null) return null;
+  const out: Array<{ id: string; created_at: string }> = [];
+  for (const id of p.accounts) {
+    const a = deps.accounts.get(id);
+    if (a) out.push({ id, created_at: a.created_at });
+  }
+  return { accounts: out };
+}
+
+function diagDb(deps: Deps): NonNullable<Deps['diag']>['db'] {
+  const db = deps.diag?.db ?? deps.dbs?.diag;
+  if (!db) throw new MailError('not_configured', 'The diagnostics database is not open.');
+  deps.diag?.flush();
+  return db;
+}
+
+const parseId = (raw: unknown): number => {
+  const s = String(raw ?? '');
+  if (!/^\d{1,15}$/.test(s)) throw new MailError('invalid_argument', 'The error id is not valid.');
+  return Number(s);
+};
+
+const NOT_FOUND = (): MailError => new MailError('not_found', 'No such error group.');
+
+export function registerHistoryRoutes(router: Router, deps: Deps, requireUnrestricted: (req: Request, res: Response, next: () => void) => void): void {
+  router.get('/diagnose/logs/history', requireRole('admin'), requireUnrestricted, (req: Request, res: Response) => {
+    try {
+      const q = parseLogHistoryQuery(req.query as Record<string, unknown>);
+      const page = queryLogHistory(diagDb(deps), q, accountCreatedAt(deps));
+      res.set('Cache-Control', 'no-store');
+      if (q.format === 'ndjson') {
+        res.type('application/x-ndjson').send(page.lines.map(l => JSON.stringify(l)).join('\n') + (page.lines.length ? '\n' : ''));
+        return;
+      }
+      res.json({ enabled: deps.config.logHistory.maxLines > 0, stats: deps.diag?.logStore.stats() ?? null, ...page });
+    } catch (e) { sendError(res, e); }
+  });
+
+  router.get('/diagnose/errors', requireRole('admin'), (req: Request, res: Response) => {
+    try {
+      const scope = errorScopeOf(deps, principalOf(res));
+      const db = diagDb(deps);
+      res.set('Cache-Control', 'no-store');
+      res.json({ counts: errorCounts(db, scope), ...listErrorGroups(db, parseErrorListQuery(req.query as Record<string, unknown>), scope) });
+    } catch (e) { sendError(res, e); }
+  });
+
+  router.get('/diagnose/errors/export', requireRole('admin'), (req: Request, res: Response) => {
+    const p = principalOf(res);
+    const a = deps.audit.begin({ principal: p, via: 'rest', action: 'errors.export', accountId: null, args: {} });
+    try {
+      const scope = errorScopeOf(deps, p);
+      const db = diagDb(deps);
+      const lines: string[] = [];
+      let before: number | undefined;
+      for (;;) {
+        const page = listErrorGroups(db, { limit: 500, ...(before !== undefined ? { before_id: before } : {}) }, scope);
+        for (const g of page.groups) lines.push(JSON.stringify(getErrorGroup(db, g.id, scope)));
+        if (page.next_before_id === null) break;
+        before = page.next_before_id;
+      }
+      a.done('ok');
+      res.set('Cache-Control', 'no-store');
+      res.set('Content-Disposition', 'attachment; filename="mailmanager-errors.ndjson"');
+      res.type('application/x-ndjson').send(lines.join('\n') + (lines.length ? '\n' : ''));
+    } catch (e) {
+      a.done('error', e instanceof MailError ? e.code : 'internal');
+      sendError(res, e);
+    }
+  });
+
+  router.get('/diagnose/errors/:id', requireRole('admin'), (req: Request, res: Response) => {
+    try {
+      const g = getErrorGroup(diagDb(deps), parseId(req.params.id), errorScopeOf(deps, principalOf(res)));
+      if (!g) throw NOT_FOUND();
+      res.set('Cache-Control', 'no-store');
+      res.json({ error_group: g });
+    } catch (e) { sendError(res, e); }
+  });
+
+  const StateBody = z.object({ state: z.enum(ERROR_STATES) }).strict();
+  router.patch('/diagnose/errors/:id', requireRole('admin'), asyncRoute((req: Request, res: Response) => {
+    const p = principalOf(res);
+    const id = parseId(req.params.id);
+    const body = parseBody(StateBody, req);
+    const scope = errorScopeOf(deps, p);
+    const db = diagDb(deps);
+    const before = getErrorGroup(db, id, scope);
+    if (!before) throw NOT_FOUND();
+    const a = deps.audit.begin({ principal: p, via: 'rest', action: 'errors.state', accountId: before.account_id, args: { id, state: body.state } });
+    try {
+      const g = setErrorState(db, id, body.state, callerLogId(p), scope);
+      if (!g) throw NOT_FOUND();
+      a.done('ok');
+      res.json({ error_group: g });
+    } catch (e) {
+      a.done('error', e instanceof MailError ? e.code : 'internal');
+      throw e;
+    }
+  }));
+
+  router.delete('/diagnose/errors', requireRole('admin'), requireUnrestricted, (req: Request, res: Response) => {
+    const p = principalOf(res);
+    try {
+      const which = req.query.state === 'all' ? 'all' : req.query.state === 'resolved' ? 'resolved' : null;
+      if (!which) throw new MailError('invalid_argument', 'state must be resolved or all.');
+      const a = deps.audit.begin({ principal: p, via: 'rest', action: 'errors.purge', accountId: null, args: { state: which } });
+      try {
+        const removed = purgeErrorGroups(diagDb(deps), which);
+        a.done('ok');
+        res.json({ removed });
+      } catch (e) {
+        a.done('error', e instanceof MailError ? e.code : 'internal');
+        throw e;
+      }
+    } catch (e) { sendError(res, e); }
+  });
+}

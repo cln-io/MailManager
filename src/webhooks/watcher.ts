@@ -17,6 +17,7 @@
  * the watcher's own principal (`system:webhooks`, role read) and `via: 'webhooks'`. One poll at a time per account;
  * timers are unref'd; start / stop are idempotent. Logs: account id, counts, UIDs, codes — never a folder name.
  */
+import { withRun } from '../diagnose/context.js';
 import { log } from '../log.js';
 import {
   isMailError, type AccountStore, type CallOptions, type Config, type ErrorCode, type MailService, type Webhook,
@@ -119,7 +120,7 @@ export function createWebhookWatcher(deps: WebhookWatcherDeps): WebhookWatcher {
   function pollAccount(accountId: string): Promise<number> {
     const busy = running.get(accountId);
     if (busy) return busy.then(() => 0);
-    const p = doPoll(accountId).catch(e => {
+    const p = withRun('webhook_poll', () => doPoll(accountId)).catch(e => {
       log.webhooks.error('webhook poll crashed', { account: accountId, code: codeOf(e) });
       stateOf(accountId).last_code = codeOf(e);
       return 0;

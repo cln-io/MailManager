@@ -21,6 +21,7 @@
  * headers Traefik + Authentik would add (proxy secret + X-Authentik-Username / -Uid / -Groups) for a role, for a user
  * in no group ('none'), or for explicit values.
  */
+import { createDiagRuntime } from '../../src/diagnose/runtime.js';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type express from 'express';
@@ -171,12 +172,16 @@ export async function startHarness(opts: HarnessOptions = {}): Promise<Harness> 
   const mail = createMailService({ config, accounts, audit, factory: opts.factory ?? fake.factory });
   const engine = config.rules.enabled ? createRuleEngine({ config, accounts, rules, mail }) : null;
   const webhooks = createWebhookRuntime({ config, db, accounts, mail }, opts.webhooks);
-  const deps: Deps = { config, db, dbs, accounts, rules, audit, mail, engine, webhooks };
+  // log history + error log on diag.db; no restart marker / crash hook (one process, many apps). Timers never fire in
+  // a test (flushMs): tests call deps.diag.flush() before reading.
+  const diag = createDiagRuntime(dbs.diag, { logHistory: config.logHistory, build: { version: 'test', git_sha: null }, flushMs: 3_600_000, ...(opts.now ? { now: opts.now } : {}) });
+  const deps: Deps = { config, db, dbs, accounts, rules, audit, mail, engine, webhooks, diag };
   let built: ReturnType<typeof createApp>;
   try {
     built = createApp(deps, { ...(opts.now ? { now: opts.now } : {}), ...(opts.mcp ? { mcp: opts.mcp } : {}) });
   } catch (e) {
     await mail.close();
+    diag.stop('test');
     closeDatabases(dbs);
     await keys.close();
     throw e;
@@ -197,6 +202,7 @@ export async function startHarness(opts: HarnessOptions = {}): Promise<Harness> 
       await webhooks.sender.stop();
       await built.close();
       await mail.close();
+      diag.stop('test');
       closeDatabases(dbs);
       await keys.close();
     },

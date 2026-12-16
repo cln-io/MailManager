@@ -22,6 +22,7 @@
  * audit (createCapGuard), never removing a row younger than `minKeepHours` (the floor) — and never more than
  * `hardMaxRows`, which the floor cannot override (an error line when that drops rows inside the floor).
  */
+import { currentRequestId, currentRunId } from '../diagnose/context.js';
 import { auditFloorAt, createCapGuard, DEFAULT_AUDIT_MAX_ROWS, DEFAULT_AUDIT_MIN_KEEP_HOURS, defaultAuditHardMaxRows } from '../db.js';
 import { argsDigest, callerLogId, log } from '../log.js';
 import { ERROR_STATUS, RULES_PRINCIPAL_SUB, type AuditEntry, type AuditLog, type Db, type ErrorCode, type Principal } from '../types.js';
@@ -53,6 +54,9 @@ export const AUDIT_ACTIONS: Readonly<Record<string, { changes: boolean }>> = Obj
   'storage.vacuum': { changes: false },
   'storage.checkpoint': { changes: false },
   'storage.backup': { changes: false },
+  'errors.state': { changes: true },
+  'errors.purge': { changes: true },
+  'errors.export': { changes: false },
 });
 
 export const FOLD_WINDOW_MS = 60_000;
@@ -99,6 +103,7 @@ interface Row {
   ms: number | null;
   count: number | null;
   last_at: string | null;
+  request_id?: string | null;
 }
 
 const OUTCOMES = new Set(['started', 'ok', 'error', 'refused']);
@@ -119,6 +124,7 @@ function toEntry(r: Row): AuditEntry {
     ms: r.ms === null ? null : Number(r.ms),
     count: r.count === null || r.count === undefined ? 1 : Math.max(1, Number(r.count)),
     last_at: r.last_at ?? null,
+    request_id: r.request_id ?? null,
   };
 }
 
@@ -176,13 +182,16 @@ interface Event {
   args_digest: string;
 }
 
+/** The request id of the HTTP request (or the run id of the background run) the event belongs to. */
+const correlationId = (): string | null => currentRequestId() ?? currentRunId();
+
 export function createAuditLog(db: Db, now: () => number = Date.now, opts: AuditLogOptions = {}): AuditLog {
   const minKeepHours = opts.minKeepHours ?? DEFAULT_AUDIT_MIN_KEEP_HOURS;
   const maxRows = opts.maxRows ?? DEFAULT_AUDIT_MAX_ROWS;
   const hardMaxRows = opts.hardMaxRows ?? defaultAuditHardMaxRows(maxRows);
   const capGuard = createCapGuard(db, 'audit', maxRows, undefined, () => ({ keepAfter: auditFloorAt(minKeepHours, now()), hardMaxRows }));
-  const insert = db.prepare(`INSERT INTO audit (at, actor, actor_sub, actor_kind, via, action, account_id, args_digest, outcome, code, ms)
-                             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+  const insert = db.prepare(`INSERT INTO audit (at, actor, actor_sub, actor_kind, via, action, account_id, args_digest, outcome, code, ms, request_id)
+                             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
   const complete = db.prepare('UPDATE audit SET outcome = ?, code = ?, ms = ? WHERE id = ?');
   // the fold target: same key, first event inside the window (audit_fold index: actor_sub, action, at)
   // The fold targets: same key, first event inside the window. Both walk the audit_fold index (actor_sub, action,
@@ -233,7 +242,7 @@ export function createAuditLog(db: Db, now: () => number = Date.now, opts: Audit
       }
     }
     if (ev.id === null) {
-      return { id: Number(insert.run(ev.at, ev.actor, ev.actor_sub, ev.actor_kind, ev.via, ev.action, ev.account_id, ev.args_digest, outcome, code, ms).lastInsertRowid), count: 1, folded: false };
+      return { id: Number(insert.run(ev.at, ev.actor, ev.actor_sub, ev.actor_kind, ev.via, ev.action, ev.account_id, ev.args_digest, outcome, code, ms, correlationId()).lastInsertRowid), count: 1, folded: false };
     }
     complete.run(outcome, code, ms, ev.id);
     return { id: ev.id, count: 1, folded: false };
@@ -244,7 +253,7 @@ export function createAuditLog(db: Db, now: () => number = Date.now, opts: Audit
       const w = who(principal);
       const started = now();
       const ev: Event = { id: null, at: new Date(started).toISOString(), actor: w.actor, actor_sub: w.actor_sub, actor_kind: w.actor_kind, via, action, account_id: accountId, args_digest: argsDigest(args) };
-      ev.id = Number(insert.run(ev.at, ev.actor, w.actor_sub, w.actor_kind, via, action, accountId, ev.args_digest, 'started', null, null).lastInsertRowid);
+      ev.id = Number(insert.run(ev.at, ev.actor, w.actor_sub, w.actor_kind, via, action, accountId, ev.args_digest, 'started', null, null, correlationId()).lastInsertRowid);
       capGuard();
       // a read is one event (logged when it completes); a change (or an unknown action) is logged when it starts too
       if (AUDIT_ACTIONS[action]?.changes !== false) line('audit begin', ev, w.log_sub, { outcome: 'started', code: null, ms: null, count: 1 });

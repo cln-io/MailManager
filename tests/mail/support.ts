@@ -73,7 +73,7 @@ export class MemoryAudit implements AuditLog {
     const row: AuditEntry = {
       id: this.rows.length + 1, at: new Date().toISOString(), actor: e.principal?.name ?? 'system', actor_sub: e.principal?.sub ?? 'system',
       actor_kind: e.principal?.kind ?? 'system', via: e.via, action: e.action, account_id: e.accountId, args_digest: argsDigest(e.args),
-      outcome: 'started', code: null, ms: null, count: 1, last_at: null,
+      outcome: 'started', code: null, ms: null, count: 1, last_at: null, request_id: null,
     };
     this.rows.push(row);
     this.args.push(e.args);

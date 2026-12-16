@@ -81,7 +81,7 @@ describe('REST', () => {
     const plainId = encodeMessageId(h.fake.addMessage('soc', 'INBOX', { ...ENVELOPE, subject: 'p', text: 'plain' }));
     const failed = await get(`/accounts/soc/messages/${enc}?decrypt=true`);
     expect([failed.status, failed.body.error]).toEqual([422, 'decryption_failed']);
-    expect(Object.keys(failed.body).sort()).toEqual(['error', 'message', 'retryable']);
+    expect(Object.keys(failed.body).sort()).toEqual(['error', 'message', 'request_id', 'retryable']);
     const nokey = await get(`/accounts/soc/messages/${toRsa}?decrypt=true`);
     expect([nokey.status, nokey.body.error]).toEqual([503, 'no_pgp_key']);
     const ne = await get(`/accounts/soc/messages/${plainId}/decrypted`);
