@@ -369,6 +369,26 @@ export const COMMANDS: Command[] = [
     },
   },
   {
+    name: 'diagnose network', args: [], summary: 'can the server reach its mail servers, OIDC and webhook hosts? DNS, TCP, TLS, greeting (admin)',
+    example: 'mailmanager diagnose network',
+    async run(ctx) {
+      const r = await ctx.client.request('GET', '/diagnose/network', { timeoutMs: 180_000 });
+      out(ctx, r.json, () => {
+        const d = r.json as { summary: string; next_step: string | null; targets: Array<Record<string, any>>; firewall_request: string }; // eslint-disable-line @typescript-eslint/no-explicit-any
+        const list = field<Array<Record<string, any>>>(d, 'targets', 'array'); // eslint-disable-line @typescript-eslint/no-explicit-any
+        ctx.print(clean(d.summary));
+        ctx.printLines(table(['TARGET', 'PORT', 'KIND', 'VERDICT', 'STAGES', 'TLS', 'CERT DAYS', 'DETAIL'], list.map(x => [
+          x.target, x.port, x.kind, x.verdict,
+          (Array.isArray(x.stages) ? x.stages : []).map((s: { stage: string; ok: boolean; ms: number }) => `${s.stage}${s.ok ? '' : '!'} ${s.ms}ms`).join(' '),
+          x.tls ? `${x.tls.protocol ?? '-'}${x.tls.trusted ? '' : ' untrusted'}${x.tls.hostname_match === false ? ' name-mismatch' : ''}` : '-',
+          x.tls?.expires_in_days ?? '-', x.detail,
+        ]), { width: ctx.width, color: ctx.color, flex: 7 }));
+        if (d.firewall_request) { ctx.print(); ctx.print(cleanBlock(d.firewall_request)); }
+        if (d.next_step) ctx.print(`next step: ${clean(d.next_step)}`);
+      });
+    },
+  },
+  {
     name: 'logs history', args: [], summary: 'log lines kept in diag.db across restarts: filter by request, run, account, time, text (admin)',
     example: 'mailmanager logs history --request-id req-0123456789abcdef',
     options: {
@@ -545,7 +565,7 @@ export const COMMANDS: Command[] = [
       out(ctx, r.json, () => {
         const t = r.json as AccountTestResult & { account: string };
         if (t.ok) ctx.print(`${paint(ctx.color, 'green', 'ok')} — ${t.folders ?? '?'} folder(s), ${t.ms} ms`);
-        else ctx.print(`${paint(ctx.color, 'red', 'FAILED')} at stage ${clean(t.stage)}: ${clean(t.code)} (${t.ms} ms)`);
+        else ctx.print(`${paint(ctx.color, 'red', 'FAILED')} at stage ${clean(t.stage)}: ${clean(t.code)} (${t.ms} ms)${(t as { verdict?: unknown }).verdict ? ` — network: ${clean((t as { verdict?: unknown }).verdict)}` : ''}`);
         if (t.stages?.length) ctx.print(`stages: ${t.stages.map(s => `${clean(s.stage)} ${s.ok ? 'ok' : 'FAILED'} ${clean(s.ms)} ms`).join(', ')}`);
         if (t.capabilities?.length) ctx.print(cut(`capabilities: ${t.capabilities.map(clean).join(' ')}`, ctx.width));
       });

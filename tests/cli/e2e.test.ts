@@ -249,6 +249,14 @@ describe('every CLI command against the real app', () => {
     expect(a.json.entries.every((e: { action: string }) => e.action === 'message.move')).toBe(true);
   });
 
+  it('diagnose network', async () => {
+    h.deps.diagNet = { lookup: async () => { throw Object.assign(new Error('x'), { code: 'ENOTFOUND' }); } };
+    await both(['diagnose', 'network'], 'dns-failed');
+    const j = await cli(['diagnose', 'network', '--json']); // within the 10 s gap
+    expect(j.code).not.toBe(0);
+    expect(j.err).toContain('rate_limited');
+  });
+
   it('diagnose state', async () => {
     await both(['diagnose', 'state'], 'process:');
     const j = await cli(['diagnose', 'state', '--json']);

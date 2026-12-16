@@ -102,7 +102,7 @@ describe('diagnose routes', () => {
     expect((await call('POST', '/diagnose/accounts/soc/test', 'read')).status).toBe(403);
     const r = await call('POST', '/diagnose/accounts/soc/test', 'admin');
     expect(r.status).toBe(200);
-    expect(r.body).toEqual({ account: 'soc', ok: false, stage: 'login', code: 'mailbox_auth_failed', folders: null, capabilities: ['IMAP4REV1', 'AUTH=PLAIN'], ms: 123, stages: [{ stage: 'credential', ms: 1, ok: true }, { stage: 'login', ms: 120, ok: false }] });
+    expect(r.body).toEqual({ account: 'soc', ok: false, stage: 'login', code: 'mailbox_auth_failed', folders: null, capabilities: ['IMAP4REV1', 'AUTH=PLAIN'], ms: 123, stages: [{ stage: 'credential', ms: 1, ok: true }, { stage: 'login', ms: 120, ok: false }], verdict: 'reachable' });
     expect((await call('POST', '/diagnose/accounts/NOT_VALID/test', 'admin')).status).toBe(400);
   });
 

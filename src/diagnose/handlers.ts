@@ -8,6 +8,7 @@ import { addPgpKeyFacts } from './pgp.js';
 import { buildDiagnoseReport, type DiagnoseReport, type ReportOptions } from './report.js';
 import { getLogRing, isLevel, MAX_QUERY_LIMIT, type RingLine, type RingQuery } from './ring.js';
 import { safeCapabilities } from './redact.js';
+import { verdictOfAccountTest, type NetworkVerdict } from './network.js';
 
 /** The report plus the PGP key check (async: it needs the PGP library, loaded only while PGP is on). */
 export async function diagnoseReport(deps: Deps, principal: Principal | null, opts?: ReportOptions): Promise<DiagnoseReport> {
@@ -130,6 +131,8 @@ export interface AccountTestReply {
   ms: number;
   /** The steps MailService ran, in order (AccountTestResult.stages); [] when it reported none. */
   stages: Array<{ stage: Stage; ms: number; ok: boolean }>;
+  /** The same vocabulary as GET /diagnose/network (null: failed before the network, e.g. no credential). */
+  verdict: NetworkVerdict | null;
 }
 
 const STAGES = ['credential', 'connect', 'tls', 'login', 'list'] as const;
@@ -144,14 +147,17 @@ export async function accountTest(deps: Deps, principal: Principal, accountId: s
   for (const x of Array.isArray(r.stages) ? r.stages.slice(0, STAGES.length + 1) : []) {
     if (x && isStage(x.stage) && typeof x.ms === 'number' && Number.isFinite(x.ms) && x.ms >= 0) stages.push({ stage: x.stage, ms: Math.round(x.ms), ok: x.ok === true });
   }
+  const stage = isStage(r.stage) ? r.stage : null;
+  const code = typeof r.code === 'string' && Object.hasOwn(ERROR_STATUS, r.code) ? r.code : null;
   return {
     account: accountId,
     ok: r.ok === true,
-    stage: isStage(r.stage) ? r.stage : null,
-    code: typeof r.code === 'string' && Object.hasOwn(ERROR_STATUS, r.code) ? r.code : null,
+    stage,
+    code,
     folders: typeof r.folders === 'number' && Number.isFinite(r.folders) ? r.folders : null,
     capabilities: safeCapabilities(r.capabilities),
     ms: typeof r.ms === 'number' && Number.isFinite(r.ms) ? Math.round(r.ms) : 0,
     stages,
+    verdict: r.ok === true ? 'reachable' : verdictOfAccountTest(stage, code),
   };
 }

@@ -24,10 +24,16 @@ import { accountTest, diagnoseReport, logs, parseLogsQuery, whoami } from './han
 import { installLogRing } from './ring.js';
 import { registerHistoryRoutes } from './history-routes.js';
 import { buildState, scopeState } from './state.js';
+import { networkTargets, runNetworkCheck, type NetworkReport } from './network.js';
+
 import { backupDb, checkpointDb, parseDbName, storageReport, vacuumDb } from '../storage/ops.js';
-import { log } from '../log.js';
+import { callerLogId, log } from '../log.js';
 
 export { installLogRing } from './ring.js';
+
+export const NETWORK_MIN_GAP_MS = 10_000;
+/** The last unrestricted network check per app (the bundle includes it without a fresh run). */
+export const lastNetwork = new WeakMap<object, NetworkReport | null>();
 
 export const RESTRICTED_ADMIN_MESSAGE = 'The diagnose report and log ring need an admin without an account restriction.';
 
@@ -66,6 +72,31 @@ export function registerDiagnoseRoutes(router: Router, deps: Deps): void {
     const full = buildState(deps);
     res.json(p.accounts === null ? full : scopeState(full, p.accounts));
   });
+
+  // one check at a time, at most one start per NETWORK_MIN_GAP_MS (each check opens up to 50 connections)
+  let netBusy = false;
+  let netLast = 0;
+  router.get('/diagnose/network', requireRole('admin'), asyncRoute(async (_req: Request, res: Response) => {
+    const p = principalOf(res);
+    if (netBusy) { sendError(res, new MailError('conflict', 'A network check is already running.')); return; }
+    if (Date.now() - netLast < NETWORK_MIN_GAP_MS) { sendError(res, new MailError('rate_limited', 'A network check ran less than 10 seconds ago.')); return; }
+    netBusy = true;
+    netLast = Date.now();
+    try {
+      let targets = networkTargets(deps);
+      // a caller limited to accounts: only the mail servers of its accounts, nothing instance-level
+      if (p.accounts !== null) {
+        const allowed = new Set(p.accounts);
+        targets = targets.filter(t => t.kind === 'imap').map(t => ({ ...t, accounts: (t.accounts ?? []).filter(a => allowed.has(a)) })).filter(t => t.accounts.length > 0);
+      }
+      const report = await runNetworkCheck(targets, { net: deps.diagNet });
+      log.app.info('network check', { caller: callerLogId(p), targets: report.targets.length, ms: report.ms, ...report.counts });
+      lastNetwork.set(deps, p.accounts === null ? report : null);
+      res.json(report);
+    } finally {
+      netBusy = false;
+    }
+  }));
 
   router.get('/diagnose/storage', requireRole('admin'), requireUnrestricted, (req: Request, res: Response) => {
     try {

@@ -985,4 +985,6 @@ export interface Deps {
   webhooks?: WebhookRuntime;
   /** Log history, error log, restart marker (src/diagnose/runtime.ts); absent = none (diagnose answers without them). */
   diag?: import('./diagnose/runtime.js').DiagRuntime;
+  /** Name lookup for GET /diagnose/network (tests); default the system resolver. */
+  diagNet?: import('./diagnose/network.js').NetDeps;
 }
