@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="512" height="512" role="img" aria-label="MailManager mark (for dark backgrounds)">
+  <title>MailManager mark (for dark backgrounds)</title>
+  <rect x="2" y="2" width="28" height="28" rx="5" fill="#6f66e6"/>
+  <path d="M7.5 9.5C12 9.5 11.5 16 16 16M7.5 22.5C12 22.5 11.5 16 16 16" stroke="#dcd9fc" stroke-width="3.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M7.5 16H24M20.5 12.5 24 16l-3.5 3.5" stroke="#ffffff" stroke-width="3.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

@@ -1,0 +1,12 @@
+# Allow-list: the build context is only what the Dockerfile copies. Everything else (node_modules, dist, .env files,
+# secrets, local DBs, .git, tests, editor and tool working files) never reaches the Docker daemon.
+*
+!package.json
+!LICENSE
+!package-lock.json
+!.npmrc
+!tsconfig.json
+!tsconfig.build.json
+!src/
+!scripts/copy-ui-assets.mjs
+!docs/topics/

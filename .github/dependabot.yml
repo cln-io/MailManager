@@ -1,0 +1,39 @@
+# Dependabot (docs/UPGRADING.md). A 7-day cooldown on every ecosystem: a release is proposed only after it has been
+# public for a week — the window in which a compromised publish is usually found and pulled. Minor and patch updates
+# come as one grouped PR per ecosystem; majors come one PR each (they need reading).
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 10
+    groups:
+      npm-minor-patch:
+        update-types: [minor, patch]
+    ignore:
+      # Held back (docs/UPGRADING.md "Held back"): typescript-eslint and ts-jest do not accept TypeScript 7 yet.
+      - dependency-name: typescript
+        update-types: [version-update:semver-major]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      actions-minor-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      docker-minor-patch:
+        update-types: [minor, patch]

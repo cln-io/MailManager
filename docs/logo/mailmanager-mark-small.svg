@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32" role="img" aria-label="MailManager mark, small sizes">
+  <title>MailManager mark, small sizes</title>
+  <rect x="2" y="2" width="28" height="28" rx="5" fill="#4b3fc4"/>
+  <path d="M8 10C11.5 10 10.5 16 14 16M8 22C11.5 22 10.5 16 14 16H24M20 12 24 16 20 20" stroke="#ffffff" stroke-width="4" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

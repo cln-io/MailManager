@@ -1,0 +1,117 @@
+name: CI
+
+# Runs only on main and only when started by the repository owner: no pull_request trigger,
+# and every job checks the branch and the actor.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    if: github.ref == 'refs/heads/main' && github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      # Supply chain: every installed package carries a valid registry signature, and no known high/critical advisory.
+      - run: npm audit signatures
+      - run: npm audit --audit-level=high
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build
+
+  integration:
+    # The integration suite (docs/TESTING.md): the real stack (MailService, imapflow backend, rule engine, REST
+    # app, CLI) against a real Dovecot in one container started by scripts/it-up.sh (pinned image, throwaway
+    # users and CA). Prints the Dovecot log when a test fails.
+    if: github.ref == 'refs/heads/main' && github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+          cache: npm
+      - run: npm ci
+      - name: Start the test Dovecot
+        # Only the env FILE's path goes to GITHUB_ENV: the CA trust (NODE_EXTRA_CA_CERTS) stays on the test step.
+        run: echo "MM_IT_ENV_FILE=$(scripts/it-up.sh)" >> "$GITHUB_ENV"
+      - name: Integration tests
+        run: env $(cat "$MM_IT_ENV_FILE") npm run test:integration
+      - name: Dovecot log
+        if: failure()
+        run: docker logs mailmanager-it-dovecot 2>&1 | tail -n 400
+      - name: Stop the test Dovecot
+        if: always()
+        run: scripts/it-down.sh
+
+  image:
+    # Builds linux/amd64 + linux/arm64 (one multi-arch tag) and pushes ghcr.io/<owner>/mailmanager :latest, :main and :sha-<short> to the GitHub Container
+    # Registry (the package's visibility is set separately in its settings), on main only, after both gates. Signs in with the run's
+    # own GITHUB_TOKEN: no repository secret needed. Nothing deploys from here: a host pulls the image itself.
+    if: github.ref == 'refs/heads/main' && github.actor == github.repository_owner
+    needs: [check, integration]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build values
+        id: v
+        env:
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          {
+            echo "image=ghcr.io/$(echo "$OWNER" | tr '[:upper:]' '[:lower:]')/mailmanager"
+            echo "sha=$(git rev-parse --short HEAD)"
+            echo "version=$(node -p "require('./package.json').version")"
+            echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } >> "$GITHUB_OUTPUT"
+      # arm64 is built under emulation (no native code in the image: npm scripts are off), for arm64 hosts.
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: |
+            MAILMANAGER_VERSION=${{ steps.v.outputs.version }}
+            MAILMANAGER_GIT_SHA=${{ steps.v.outputs.sha }}
+            MAILMANAGER_BUILD_DATE=${{ steps.v.outputs.date }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.v.outputs.version }}
+            org.opencontainers.image.licenses=AGPL-3.0-or-later
+          tags: |
+            ${{ steps.v.outputs.image }}:latest
+            ${{ steps.v.outputs.image }}:main
+            ${{ steps.v.outputs.image }}:sha-${{ steps.v.outputs.sha }}

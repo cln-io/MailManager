@@ -1,0 +1,238 @@
+version: '3.8'
+
+# MailManager — REST API + MCP server over IMAP mailboxes (deploy/swarm/mailmanager.md).
+# Placeholders only: replace mail.example.test, auth.example.test, the registry and the node name.
+
+services:
+
+  app:
+    image: registry.example.test/mailmanager:latest
+
+    networks:
+      # Only the shared Traefik network. The container also needs outbound access to the IMAP servers
+      # (port 993 / 143) and to the identity provider's JWKS URL.
+      - traefik-int
+
+    # Never block on a stalled log driver: a stuck driver stops stdout, the healthcheck times out and Swarm stops the
+    # task. Non-blocking drops lines instead.
+    logging:
+      options:
+        mode: non-blocking
+        max-buffer-size: 4m
+
+    deploy:
+      # One process owns the SQLite file and the mailbox connections (docs/SCOPE.md §12): never more than 1.
+      replicas: 1
+      restart_policy:
+        # any: a SIGTERM'd task exits 0 (graceful shutdown); on-failure would leave it stopped
+        condition: any
+      update_config:
+        # stop the old task before starting the new one: two processes must never share the SQLite file
+        order: stop-first
+      placement:
+        constraints:
+          # The SQLite volume is node-local: pin to one node.
+          - node.hostname == SWARM-NODE-1.EXAMPLE.TEST
+      labels:
+        - "traefik.enable=true"
+        - "traefik.docker.network=traefik-int"
+        - "traefik.http.services.mailmanager.loadbalancer.server.port=3000"
+        # http → https
+        - "traefik.http.routers.mailmanager.rule=Host(`mail.example.test`)"
+        - "traefik.http.routers.mailmanager.entrypoints=web"
+        - "traefik.http.routers.mailmanager.middlewares=mailmanager-https-redirect"
+        - "traefik.http.middlewares.mailmanager-https-redirect.redirectscheme.scheme=https"
+        - "traefik.http.middlewares.mailmanager-https-redirect.redirectscheme.permanent=true"
+        # The machine paths: every one is bearer-checked by the app itself (OAuth access token or API key), so they are
+        # routed WITHOUT the Authentik forward-auth middleware (a machine caller cannot pass an interactive login).
+        # Any other path without a router gets Traefik's 404. No compression (MCP answers may stream). The middleware
+        # blanks the X-Authentik-* headers a client could forge, LiteLLM's key header and the UI's proxy-secret header
+        # (a client must never be able to send it past this router); the app removes them outside /ui too (SCOPE §2).
+        - "traefik.http.routers.mailmanager-secured.rule=Host(`mail.example.test`) && (PathPrefix(`/api/`) || Path(`/mcp`) || PathPrefix(`/.well-known/oauth-protected-resource`) || Path(`/healthz`))"
+        - "traefik.http.routers.mailmanager-secured.entrypoints=websecure"
+        - "traefik.http.routers.mailmanager-secured.tls=true"
+        - "traefik.http.routers.mailmanager-secured.service=mailmanager"
+        - "traefik.http.routers.mailmanager-secured.middlewares=mailmanager-strip-identity"
+        - "traefik.http.middlewares.mailmanager-strip-identity.headers.customrequestheaders.X-authentik-username="
+        - "traefik.http.middlewares.mailmanager-strip-identity.headers.customrequestheaders.X-authentik-groups="
+        - "traefik.http.middlewares.mailmanager-strip-identity.headers.customrequestheaders.X-authentik-email="
+        - "traefik.http.middlewares.mailmanager-strip-identity.headers.customrequestheaders.X-authentik-name="
+        - "traefik.http.middlewares.mailmanager-strip-identity.headers.customrequestheaders.X-authentik-uid="
+        - "traefik.http.middlewares.mailmanager-strip-identity.headers.customrequestheaders.X-authentik-jwt="
+        - "traefik.http.middlewares.mailmanager-strip-identity.headers.customrequestheaders.x-litellm-api-key="
+        - "traefik.http.middlewares.mailmanager-strip-identity.headers.customrequestheaders.X-MailManager-Proxy-Secret="
+        # The web UI (docs/UI.md), off by default like MAILMANAGER_UI_ENABLED below: uncomment together with it.
+        # /ui is the ONE path routed WITH Authentik forward auth (a person signs in in the browser). Middlewares, in
+        # order: blank whatever identity / secret headers the client sent → Authentik (adds X-Authentik-Username,
+        # -Groups, -Uid) → add X-MailManager-Proxy-Secret. The app believes the X-Authentik-* headers ONLY with that
+        # secret, so a request that reaches the container any other way (another router, the overlay network) carries
+        # no identity. The value comes from the deploy shell (`MAILMANAGER_UI_PROXY_SECRET_VALUE=… docker stack deploy
+        # …`); it must equal the Docker secret MAILMANAGER_UI_PROXY_SECRET below. Labels are readable by anyone who can
+        # inspect the service: keep that circle small and rotate as in docs/UI.md.
+        # - "traefik.http.routers.mailmanager-ui.rule=Host(`mail.example.test`) && PathPrefix(`/ui`)"
+        # - "traefik.http.routers.mailmanager-ui.entrypoints=websecure"
+        # - "traefik.http.routers.mailmanager-ui.tls=true"
+        # - "traefik.http.routers.mailmanager-ui.service=mailmanager"
+        # - "traefik.http.routers.mailmanager-ui.middlewares=mailmanager-strip-identity,authentik-auth@swarm,mailmanager-ui-secret"
+        # - "traefik.http.middlewares.mailmanager-ui-secret.headers.customrequestheaders.X-MailManager-Proxy-Secret=${MAILMANAGER_UI_PROXY_SECRET_VALUE}"
+
+    environment:
+      # -- Core ---------------------------------------------------------------
+      PORT: "3000"
+      LOG_LEVEL: "info"
+      MAILMANAGER_DB_PATH: "/data/mailmanager.db"
+      # The database is a small bounded log, never a copy of mail (docs/SCOPE.md §9): with the defaults it stays
+      # under ~5 MiB (+ a -wal file truncated after each prune), so the /data volume can be tiny.
+      MAILMANAGER_RETENTION_DAYS: "30"           # days of rule_runs + audit rows kept (0 = no age bound)
+      MAILMANAGER_AUDIT_MAX_ROWS: "5000"         # newest audit rows kept (0 = no cap)
+      MAILMANAGER_AUDIT_HARD_MAX_ROWS: "50000"   # ceiling the floor cannot override (>= the cap; dropping fresh rows logs an error)
+      MAILMANAGER_AUDIT_MIN_KEEP_HOURS: "24"     # the cap never removes audit rows younger than this; the `audit` log channel is the record — ship the container logs
+      MAILMANAGER_RULE_RUNS_MAX_ROWS: "5000"     # newest rule_runs rows kept (0 = no cap)
+
+      # -- Public address -------------------------------------------------------
+      # Its host is always an allowed Host header. Add internal names (e.g. the name LiteLLM uses on the overlay)
+      # to MAILMANAGER_ALLOWED_HOSTS, comma separated.
+      MAILMANAGER_PUBLIC_URL: "https://mail.example.test"
+      MAILMANAGER_ALLOWED_HOSTS: ""
+
+      # -- Callers --------------------------------------------------------------
+      # API keys: the secret MAILMANAGER_API_KEYS below (read from /run/secrets/MAILMANAGER_API_KEYS because the
+      # variable is unset). OAuth access tokens (Authentik, docs/SETUP.md): leave issuer + JWKS empty and only API
+      # keys can authenticate.
+      MAILMANAGER_OIDC_ISSUER: ""                # e.g. https://auth.example.test/application/o/mailmanager/
+      MAILMANAGER_OIDC_JWKS_URL: ""              # e.g. https://auth.example.test/application/o/mailmanager/jwks/
+      MAILMANAGER_OIDC_AUDIENCE: ""              # default: MAILMANAGER_PUBLIC_URL
+      MAILMANAGER_OIDC_REQUIRED_SCOPE: ""        # e.g. mailmanager
+      # Role from groups, admin > write > read. An unset WRITE / ADMIN group: that role cannot be reached by token.
+      # An unset READ group: EVERY valid token of the provider may read — set it.
+      MAILMANAGER_GROUP_READ: ""                 # e.g. mailmanager-read
+      MAILMANAGER_GROUP_WRITE: ""                # e.g. mailmanager-write
+      MAILMANAGER_GROUP_ADMIN: ""                # e.g. mailmanager-admin
+
+      # -- Safety switches (all at their safe default) ---------------------------
+      # true: move / copy / flag / create-folder are allowed at all. Each account must ALSO have allow_writes, and
+      # the caller role write. Off: every write answers 403 writes_disabled (REST, MCP and rules).
+      MAILMANAGER_WRITES_ENABLED: "false"
+      # true: the rule poller runs; rules in mode live then act (through the write gates above), rules in mode
+      # dry_run record what they would do. Off: rules can still be stored and tested over REST.
+      MAILMANAGER_RULES_ENABLED: "false"
+      # true: POST /mcp and the OAuth metadata documents are served (OAuth tokens only, never API keys). Off: 404.
+      MAILMANAGER_MCP_ENABLED: "false"
+      # true: an account may use tls_verify false. Never in production.
+      MAILMANAGER_ALLOW_INSECURE_TLS: "false"
+      # true: the web UI under /ui (docs/UI.md). Needs the mailmanager-ui router above and the secret
+      # MAILMANAGER_UI_PROXY_SECRET below (without it /ui answers 503; /api is unaffected).
+      MAILMANAGER_UI_ENABLED: "false"
+      # true: the webhook watcher runs and arrivals are POSTed, signed, to each webhook's URL (docs/WEBHOOKS.md).
+      # Off: webhooks can be stored and test-pinged, nothing else is sent.
+      MAILMANAGER_WEBHOOKS_ENABLED: "false"
+      # true: PGP-encrypted mail can be decrypted on request with the account's key from the secret
+      # MAILMANAGER_PGP_KEYS below (docs/PGP.md). Anyone with role read on such an account can then read its encrypted
+      # mail. Off: the PGP library is never loaded.
+      MAILMANAGER_PGP_ENABLED: "false"
+      # MAILMANAGER_PGP_MAX_DECRYPTED_BYTES: "26214400"
+
+      # -- Webhooks (docs/WEBHOOKS.md) ----------------------------------------------
+      # The ONLY hosts a webhook may call (host, host:port, http://host:port; exact match). Empty: nothing is sent.
+      # MAILMANAGER_WEBHOOK_ALLOWED_HOSTS: ""     # e.g. hooks.example.test
+      # The signing secrets come from the secret MAILMANAGER_WEBHOOK_SECRETS below (JSON keyed "<account>/<name>").
+      # MAILMANAGER_WEBHOOK_TIMEOUT_MS: "10000"
+      # MAILMANAGER_WEBHOOK_MAX_ATTEMPTS: "6"
+      # Webhook requests honour HTTPS_PROXY / NO_PROXY when NODE_USE_ENV_PROXY=1 (below).
+
+      # -- MCP (only read with MAILMANAGER_MCP_ENABLED=true) ----------------------
+      # MAILMANAGER_MCP_RESOURCE_URL: ""         # default: MAILMANAGER_PUBLIC_URL + /mcp
+      # MAILMANAGER_MCP_REQUIRED_SCOPE: ""       # e.g. mailmanager-mcp
+      # MAILMANAGER_MCP_USER_GROUP: ""           # group required for any MCP access
+      # true: the MCP tools move_message / set_message_flags are registered (still need role write, confirm: true
+      # and both write switches).
+      # MAILMANAGER_MCP_ENABLE_MOVE: "false"
+      # true: MCP tools return attachment and raw-message bytes (audited).
+      # MAILMANAGER_MCP_ENABLE_DOWNLOADS: "false"
+      # true: the MCP tool get_message_decrypted is registered (audited; needs MAILMANAGER_PGP_ENABLED).
+      # MAILMANAGER_MCP_ENABLE_DECRYPT: "false"
+
+      # -- Proxy & CA (Node's own variables, not MailManager settings) ------------
+      # IMAP connections never use an HTTP proxy. NODE_EXTRA_CA_CERTS adds a private CA for the JWKS fetch and for
+      # IMAP servers with an internal certificate (read once at process start).
+      # NODE_EXTRA_CA_CERTS: "/run/secrets/CA_BUNDLE"
+      # HTTPS_PROXY: "http://proxy.example.test:3128"
+      # NO_PROXY: "auth.example.test,localhost,127.0.0.1"
+      # NODE_USE_ENV_PROXY: "1"
+
+    # Read-only root file system; the only writable places are the data volume and a tmpfs /tmp.
+    read_only: true
+    volumes:
+      - mailmanager-data:/data
+      - type: tmpfs
+        target: /tmp
+
+    secrets:
+      # Mounted under the variable's name: the server reads /run/secrets/<NAME> when <NAME> is unset.
+      # To rotate, create a new secret and change only `source` (deploy/swarm/mailmanager.md).
+      - source: MAILMANAGER_API_KEYS
+        target: MAILMANAGER_API_KEYS
+        uid: "1000"          # the image's user `node`
+        gid: "1000"
+        mode: 0400
+      - source: MAILMANAGER_IMAP_CREDENTIALS
+        target: MAILMANAGER_IMAP_CREDENTIALS
+        uid: "1000"          # the image's user `node`
+        gid: "1000"
+        mode: 0400
+      # The UI's proxy secret (only with MAILMANAGER_UI_ENABLED=true): the same value as the Traefik label above.
+      # - source: MAILMANAGER_UI_PROXY_SECRET
+      #   target: MAILMANAGER_UI_PROXY_SECRET
+      #   uid: "1000"
+      #   gid: "1000"
+      #   mode: 0400
+      # Webhook signing secrets (only with MAILMANAGER_WEBHOOKS_ENABLED=true): { "soc/pipeline": "<>= 32 chars>" }.
+      # - source: MAILMANAGER_WEBHOOK_SECRETS
+      #   target: MAILMANAGER_WEBHOOK_SECRETS
+      #   uid: "1000"
+      #   gid: "1000"
+      #   mode: 0400
+      # PGP keys (only with MAILMANAGER_PGP_ENABLED=true; docs/PGP.md): the JSON keyed by account id, and the key /
+      # passphrase files it points at (e.g. /run/secrets/pgp_soc_key).
+      # - source: MAILMANAGER_PGP_KEYS
+      #   target: MAILMANAGER_PGP_KEYS
+      #   uid: "1000"
+      #   gid: "1000"
+      #   mode: 0400
+      # - source: pgp_soc_key
+      #   target: pgp_soc_key
+      #   uid: "1000"
+      #   gid: "1000"
+      #   mode: 0400
+      # - source: pgp_soc_pass
+      #   target: pgp_soc_pass
+      #   uid: "1000"
+      #   gid: "1000"
+      #   mode: 0400
+      # - CA_BUNDLE
+
+volumes:
+  mailmanager-data:
+    external: true
+
+networks:
+  traefik-int:
+    external: true
+
+secrets:
+  MAILMANAGER_API_KEYS:
+    external: true
+  MAILMANAGER_IMAP_CREDENTIALS:
+    external: true
+  # MAILMANAGER_UI_PROXY_SECRET:
+  #   external: true
+  # MAILMANAGER_WEBHOOK_SECRETS:
+  #   external: true
+  # MAILMANAGER_PGP_KEYS:
+  #   external: true
+  # pgp_soc_key:
+  #   external: true
+  # pgp_soc_pass:
+  #   external: true
+  # CA_BUNDLE:
+  #   external: true

@@ -1,0 +1,5 @@
+# THROWAWAY test users of the integration suite. These passwords exist only for a local, disposable Dovecot
+# container; they protect nothing and are committed on purpose. Never reuse them anywhere.
+alice@it.example.test:{PLAIN}it-throwaway-alice-7Qm2
+bob@it.example.test:{PLAIN}it-throwaway-bob-4Zx9
+carol@it.example.test:{PLAIN}it-throwaway-carol-8Wv3

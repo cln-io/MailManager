@@ -1,0 +1,65 @@
+{
+  "name": "mail-manager",
+  "version": "0.1.0",
+  "description": "REST API and MCP server over several IMAP mailboxes: read, move, flag and rule-driven handling of shared mailboxes, behind OAuth",
+  "type": "module",
+  "private": true,
+  "main": "dist/index.js",
+  "engines": {
+    "node": ">=26.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json && node scripts/copy-ui-assets.mjs",
+    "start": "node dist/index.js",
+    "dev": "tsx watch src/index.ts",
+    "test": "NODE_OPTIONS=--experimental-vm-modules jest",
+    "test:integration": "NODE_OPTIONS=--experimental-vm-modules jest -c jest.integration.config.js --runInBand",
+    "test:coverage": "NODE_OPTIONS=--experimental-vm-modules jest --coverage",
+    "lint": "eslint",
+    "lint:fix": "eslint --fix",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "verify": "npm run typecheck && npm run lint && npm test && npm run third-party -- --check",
+    "gen:env": "tsx scripts/gen-env.ts",
+    "live-check": "tsx scripts/live-check.ts",
+    "cli": "tsx src/cli/index.ts",
+    "logo": "tsx scripts/build-logo.ts",
+    "third-party": "tsx scripts/third-party.ts"
+  },
+  "license": "AGPL-3.0-or-later",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cln-io/MailManager.git"
+  },
+  "homepage": "https://github.com/cln-io/MailManager",
+  "dependencies": {
+    "@modelcontextprotocol/node": "^2.1.2",
+    "@modelcontextprotocol/server": "^2.5.0",
+    "express": "^5.3.0",
+    "imapflow": "^2.15.0",
+    "jose": "^6.3.1",
+    "mailparser": "^3.15.5",
+    "openpgp": "^6.3.3",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@jest/globals": "^30.5.2",
+    "@types/express": "^5.0.6",
+    "@types/node": "^26.6.12",
+    "@types/supertest": "^7.2.1",
+    "eslint": "^10.17.0",
+    "jest": "^30.5.2",
+    "supertest": "^7.3.2",
+    "ts-jest": "^29.4.15",
+    "tsx": "^4.23.16",
+    "typescript": "~6.0.3",
+    "typescript-eslint": "^8.76.0"
+  },
+  "overrides": {
+    "glob": "^14.0.6",
+    "minimatch": "^11.0.8"
+  },
+  "bin": {
+    "mailmanager": "dist/cli/index.js"
+  }
+}

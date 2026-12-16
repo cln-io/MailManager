@@ -1,0 +1,103 @@
+/* MailManager web UI: one stylesheet, no external fonts, light + dark via prefers-color-scheme. */
+:root {
+  --bg: #f6f7f9; --panel: #ffffff; --text: #1d232b; --muted: #5f6b7a; --border: #d8dde4;
+  --accent: #2f6f9f; --accent-text: #ffffff; --on: #1f7a44; --warn: #9a6700; --bad: #b42318;
+  --badge: #eef1f5; --code: #eef1f5;
+  color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #14181d; --panel: #1c2128; --text: #e3e7ec; --muted: #98a3b0; --border: #333b45;
+    --accent: #5b9fd3; --accent-text: #0e1216; --on: #4cc27e; --warn: #e0a83a; --bad: #f2706a;
+    --badge: #2a313a; --code: #262c34;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+a { color: var(--accent); }
+code, pre, textarea.json { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; }
+code { background: var(--code); padding: 0 4px; border-radius: 3px; }
+h1 { font-size: 20px; margin: 0 0 12px; }
+h2 { font-size: 16px; margin: 18px 0 8px; }
+.muted { color: var(--muted); }
+.small { font-size: 12px; }
+
+.top { display: flex; align-items: center; gap: 16px; padding: 10px 18px; background: var(--panel); border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+.brand { font-weight: 700; text-decoration: none; color: var(--text); }
+.brand { display: inline-flex; align-items: center; gap: 8px; }
+.brand-mark { display: block; width: 24px; height: 24px; }
+#nav { display: flex; gap: 12px; }
+.spacer { flex: 1; }
+.badges, .who { display: flex; gap: 6px; align-items: center; }
+.who-name { font-weight: 600; }
+
+.badge { display: inline-block; padding: 1px 7px; border-radius: 10px; background: var(--badge); font-size: 12px; margin-right: 4px; white-space: nowrap; }
+.badge.on { color: var(--on); }
+.badge.off { color: var(--muted); }
+.badge.warn { color: var(--warn); }
+.badge.bad { color: var(--bad); }
+.badge.role { color: var(--accent); }
+
+.errorbar { display: flex; gap: 12px; align-items: center; padding: 8px 18px; background: var(--panel); border-bottom: 2px solid var(--bad); color: var(--bad); }
+.errorbar[hidden] { display: none; }
+.errorbar span { flex: 1; }
+.error-text { color: var(--bad); }
+
+main { padding: 18px; max-width: 1400px; }
+.page { background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 16px 18px; }
+
+button, a.button { font: inherit; padding: 4px 10px; border: 1px solid var(--border); border-radius: 4px; background: var(--badge); color: var(--text); cursor: pointer; text-decoration: none; display: inline-block; }
+button:hover, a.button:hover { border-color: var(--accent); }
+button.primary { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+button.danger { color: var(--bad); }
+button:disabled { opacity: .5; cursor: default; }
+.actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 10px 0; }
+.row-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.more { margin-top: 10px; }
+
+table.grid { border-collapse: collapse; width: 100%; }
+table.grid th, table.grid td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); vertical-align: top; overflow-wrap: anywhere; }
+table.grid th { font-size: 12px; color: var(--muted); font-weight: 600; }
+
+input[type=text], input[type=number], select, textarea { font: inherit; padding: 4px 6px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg); color: var(--text); }
+textarea.json { width: 100%; }
+.form { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px 16px; }
+.field { display: flex; flex-direction: column; gap: 3px; }
+.field-label { font-size: 12px; color: var(--muted); }
+.filters { display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap; margin-bottom: 10px; }
+.credkey { margin-top: 12px; }
+
+.split { display: flex; gap: 18px; align-items: flex-start; }
+.split aside { min-width: 180px; max-width: 260px; }
+.grow { flex: 1; min-width: 0; }
+.folders { list-style: none; padding: 0; margin: 0; }
+.folders li { padding: 2px 0; overflow-wrap: anywhere; }
+.folders li.active a { font-weight: 700; }
+
+.subject { overflow-wrap: anywhere; }
+dl.kv { display: grid; grid-template-columns: max-content 1fr; gap: 2px 12px; margin: 0 0 10px; }
+dl.kv dt { color: var(--muted); }
+dl.kv dd { margin: 0; overflow-wrap: anywhere; }
+pre.body, pre.json { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--bg); border: 1px solid var(--border); border-radius: 4px; padding: 10px; max-height: 70vh; overflow: auto; }
+details.section { margin: 6px 0; }
+details.section summary { cursor: pointer; font-weight: 600; }
+.move { display: inline-flex; gap: 6px; }
+
+.dialog { border: 1px solid var(--border); border-radius: 6px; background: var(--panel); color: var(--text); max-width: 520px; padding: 16px 18px; }
+.dialog::backdrop { background: rgba(0, 0, 0, .45); }
+.dialog p { overflow-wrap: anywhere; }
+
+@media (max-width: 800px) { .split { flex-direction: column; } .split aside { max-width: none; } }
+
+/* PGP (SCOPE §17): decrypted content and text that was NOT encrypted never share a box */
+.pgp-bar { align-items: center; }
+.pgp-box { border: 2px solid var(--border); border-radius: 6px; margin: 10px 0; padding: 6px 8px; }
+.pgp-box .pgp-label { font-size: 12px; font-weight: 600; margin-bottom: 4px; }
+.pgp-box.decrypted { border-color: var(--on); }
+.pgp-box.decrypted .pgp-label { color: var(--on); }
+.pgp-box.outside { border-color: var(--warn); border-style: dashed; }
+.pgp-box.outside .pgp-label { color: var(--warn); }
+.pgp-box.failed { border-color: var(--bad); }
+.pgp-box.failed .pgp-label { color: var(--bad); }
+
+.footer { padding: 10px 18px; color: var(--muted); font-size: 12px; border-top: 1px solid var(--border); }

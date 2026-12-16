@@ -1,0 +1,29 @@
+{
+  "_comment": "Seeded test data that must never appear in a log line (tests/integration/log-capture.ts + global-teardown.mjs). The users, their passwords and the host come from the MM_IT_* environment and are added at run time.",
+  "terms": [
+    "example.test",
+    "Integration message",
+    "Body of integration message",
+    "Quarterly report",
+    "Invoice 42 overdue",
+    "Grüße",
+    "München",
+    "Jürgen",
+    "Needle exact",
+    "Bericht für Jürgen",
+    "Walk-through message",
+    "Invoice with a twist",
+    "Looks normal",
+    "The one needle in the big folder",
+    "x-gateway-verdict",
+    "Quarantine",
+    "Projects.Alpha",
+    "Cases.Open",
+    "Cases.2026",
+    "Prüfung",
+    "Walk.Done",
+    "Inbox2",
+    "notes.txt",
+    "pixel.png"
+  ]
+}

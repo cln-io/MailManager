@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>MailManager</title>
+<link rel="icon" href="/ui/assets/favicon-32.png" type="image/png" sizes="32x32">
+<link rel="icon" href="/ui/assets/favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/ui/assets/apple-touch-icon.png">
+<link rel="stylesheet" href="/ui/assets/app.css">
+<script type="module" src="/ui/assets/app.js"></script>
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="#/accounts"><picture><source srcset="/ui/assets/mark-small-dark.svg" media="(prefers-color-scheme: dark)"><img class="brand-mark" src="/ui/assets/mark-small.svg" width="24" height="24" alt=""></picture>MailManager</a>
+  <nav id="nav"></nav>
+  <div class="spacer"></div>
+  <div id="switches" class="badges"></div>
+  <div id="who" class="who"></div>
+</header>
+<div id="errorbar" class="errorbar" role="alert" hidden>
+  <span id="errortext"></span>
+  <button id="errorclose" type="button">Dismiss</button>
+</div>
+<main id="main"><p class="muted">Loading…</p></main>
+<footer id="footer" class="footer"></footer>
+<dialog id="confirm" class="dialog"></dialog>
+<noscript>This page needs JavaScript.</noscript>
+</body>
+</html>

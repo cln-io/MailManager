@@ -1,0 +1,73 @@
+# Example only: copy, adapt, and keep real values out of the repository.
+#
+# Secrets: MAILMANAGER_API_KEYS and MAILMANAGER_IMAP_CREDENTIALS are not set as variables. When a secret variable is
+# unset, the server reads the file of the same name in SECRETS_DIR (default /run/secrets), so mounting each secret
+# under its variable's name is enough. Create the two files first (docs/SETUP.md):
+#   secrets/MAILMANAGER_API_KEYS          JSON array  [{ "name": "ingest-prod", "key": "mm_…", "role": "write" }]
+#   secrets/MAILMANAGER_IMAP_CREDENTIALS  JSON object { "svc-soc@imap.example.test": "…" }
+#
+# Web UI (docs/UI.md, off by default): it must sit behind a proxy with Authentik forward auth that adds the header
+# X-MailManager-Proxy-Secret (the swarm stack shows the Traefik labels). To use it, set MAILMANAGER_UI_ENABLED=true in
+# .env, create secrets/MAILMANAGER_UI_PROXY_SECRET (>= 32 random characters, e.g. `openssl rand -hex 32`) and
+# uncomment the two "ui" lines below. Do not publish port 3000 beyond the proxy: anyone who can reach it directly
+# gets /api (bearer-checked) but never the UI without the secret.
+#
+# Webhooks (docs/WEBHOOKS.md, off by default): set MAILMANAGER_WEBHOOKS_ENABLED=true and
+# MAILMANAGER_WEBHOOK_ALLOWED_HOSTS=<receiver host> in .env, create secrets/MAILMANAGER_WEBHOOK_SECRETS
+# ({ "<account>/<webhook name>": "<>= 32 random characters>" }) and uncomment the two "webhooks" lines below.
+#
+# PGP decryption (docs/PGP.md, off by default; once on, anyone with role read on an account with a key can read its
+# encrypted mail): set MAILMANAGER_PGP_ENABLED=true in .env, create secrets/MAILMANAGER_PGP_KEYS
+# ({ "soc": { "private_key": "/run/secrets/pgp_soc_key", "passphrase": "/run/secrets/pgp_soc_pass" } }) and the two
+# files it names, and uncomment the "pgp" lines below.
+services:
+  mailmanager:
+    image: mailmanager:latest
+    build: .
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    env_file: .env
+    secrets:
+      - source: mailmanager_api_keys
+        target: MAILMANAGER_API_KEYS
+      - source: mailmanager_imap_credentials
+        target: MAILMANAGER_IMAP_CREDENTIALS
+      # - source: mailmanager_ui_proxy_secret     # ui
+      #   target: MAILMANAGER_UI_PROXY_SECRET
+      # - source: mailmanager_webhook_secrets     # webhooks
+      #   target: MAILMANAGER_WEBHOOK_SECRETS
+      # - source: mailmanager_pgp_keys            # pgp
+      #   target: MAILMANAGER_PGP_KEYS
+      # - source: pgp_soc_key                     # pgp
+      #   target: pgp_soc_key
+      # - source: pgp_soc_pass                    # pgp
+      #   target: pgp_soc_pass
+    volumes:
+      # the SQLite file: a small bounded log, never a copy of mail — under ~5 MiB with the defaults (+ a -wal file
+      # truncated after each prune; docs/SCOPE.md §9), so this volume can be tiny
+      - mailmanager_data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+
+secrets:
+  mailmanager_api_keys:
+    file: ./secrets/MAILMANAGER_API_KEYS
+  mailmanager_imap_credentials:
+    file: ./secrets/MAILMANAGER_IMAP_CREDENTIALS
+  # mailmanager_ui_proxy_secret:                 # ui
+  #   file: ./secrets/MAILMANAGER_UI_PROXY_SECRET
+  # mailmanager_webhook_secrets:                 # webhooks
+  #   file: ./secrets/MAILMANAGER_WEBHOOK_SECRETS
+  # mailmanager_pgp_keys:                        # pgp
+  #   file: ./secrets/MAILMANAGER_PGP_KEYS
+  # pgp_soc_key:                                 # pgp
+  #   file: ./secrets/pgp_soc_key.asc
+  # pgp_soc_pass:                                # pgp
+  #   file: ./secrets/pgp_soc_pass
+
+volumes:
+  mailmanager_data:
