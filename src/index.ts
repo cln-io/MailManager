@@ -60,7 +60,7 @@ const accounts = createAccountStore(db, undefined, { history: dbs.history, diag:
 prune();
 const audit = createAuditLog(dbs.audit, Date.now, { maxRows: config.auditMaxRows, minKeepHours: config.auditMinKeepHours, hardMaxRows: config.auditHardMaxRows });
 const rules = createRuleStore(db, { maxRuns: config.ruleRunsMaxRows, history: dbs.history });
-const mail = createMailService({ config, accounts, audit, factory: imapBackendFactory });
+const mail = createMailService({ config, accounts, audit, factory: imapBackendFactory, observe: ev => diag.trace.record(ev) });
 const engine: RuleEngine | null = config.rules.enabled && !config.errors.length ? createRuleEngine({ config, accounts, rules, mail }) : null;
 // webhooks: store + sender always (REST + explicit test); watcher + outbox loop only with MAILMANAGER_WEBHOOKS_ENABLED
 const webhooks = createWebhookRuntime({ config, db, accounts, mail });

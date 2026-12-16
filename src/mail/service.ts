@@ -31,12 +31,15 @@ import { AccountSlot, Deadline, closeQuietly, connectionStamp, safeUsable } from
 import {
   checkFolderPath, checkHeaderNames, checkSearchDate, checkSearchTerm, checkUid, normalizeFlags, normalizeMessageId,
 } from './validate.js';
+import type { MailOpEvent } from '../diagnose/trace.js';
 
 export interface MailServiceDeps {
   config: Config;
   accounts: AccountStore;
   audit: AuditLog;
   factory: MailBackendFactory;
+  /** Called after every mailbox operation (the time-boxed trace, src/diagnose/trace.ts); must not throw. */
+  observe?: (ev: MailOpEvent) => void;
 }
 
 export const DEFAULT_LIST_LIMIT = 50;
@@ -234,7 +237,17 @@ export function createMailService(deps: MailServiceDeps): MailService {
    * Runs `work` on the account's connection, one call at a time, under the call's deadline. Reads get one retry
    * on a fresh connection when the connection died under them.
    */
-  async function onConnection<T>(account: Account, op: string, kind: Kind, o: CallOptions | undefined, work: (b: MailBackend, d: Deadline) => Promise<T>): Promise<T> {
+  function observed(ev: MailOpEvent): void {
+    if (!deps.observe) return;
+    try { deps.observe(ev); } catch { /* a trace never breaks a mailbox call */ }
+  }
+  /** Message bytes a fetch returned (the raw buffer, possibly one or two levels down); null for other results. */
+  const bytesOf = (v: unknown): number | null => {
+    for (let x: unknown = v, i = 0; i < 3 && x && typeof x === 'object'; i++, x = (x as { raw?: unknown }).raw) if (x instanceof Uint8Array) return x.byteLength;
+    return null;
+  };
+
+  async function onConnection<T>(account: Account, op: string, kind: Kind, o: CallOptions | undefined, work: (b: MailBackend, d: Deadline) => Promise<T>, folder?: string): Promise<T> {
     if (closed) throw new MailError('mailbox_unavailable', 'The mail service is shutting down.');
     const slot = slotFor(account.id);
     const d = new Deadline(cfg.opTimeoutMs, o?.signal);
@@ -268,11 +281,13 @@ export function createMailService(deps: MailServiceDeps): MailService {
       }));
       noteOk(account.id);
       log.mail.debug('mailbox call', { account: account.id, op, ms: Date.now() - t0 });
+      observed({ account_id: account.id, op, ok: true, code: null, ms: Date.now() - t0, folder: folder ?? null, bytes_in: bytesOf(result) });
       return result;
     } catch (e) {
       const err = asMailError(e);
       noteError(account.id, err.code);
       logFailure(account.id, op, err, Date.now() - t0);
+      observed({ account_id: account.id, op, ok: false, code: err.code, ms: Date.now() - t0, folder: folder ?? null });
       throw err;
     } finally {
       d.signal.removeEventListener('abort', onAbort);
@@ -334,7 +349,7 @@ export function createMailService(deps: MailServiceDeps): MailService {
         h.done('error', d.fired ? 'timeout' : asMailError(e).code);
         throw e;
       }
-    });
+    }, ref.folder);
   }
 
   // ------------------------------------------------------------------ PGP decryption (SCOPE §17)
@@ -462,14 +477,14 @@ export function createMailService(deps: MailServiceDeps): MailService {
           h.done('error', d.fired ? 'timeout' : asMailError(e).code);
           throw e;
         }
-      });
+      }, path);
       return { ok: true };
     },
 
     async listMessages(p, accountId, query, o) {
       const q = normalizeQuery(query);
       const account = gate(p, accountId, 'read', 'read');
-      const page = await onConnection(account, 'listMessages', 'read', o, b => b.listMessages(q));
+      const page = await onConnection(account, 'listMessages', 'read', o, b => b.listMessages(q), q.folder);
       const ascending = q.after_uid !== undefined;
       // Ascending: keep the keyset strict whatever the backend answered (`n:*` names the highest UID even below n).
       const rows = ascending ? page.messages.filter(m => m.ref.uid > q.after_uid!) : page.messages;
@@ -492,7 +507,7 @@ export function createMailService(deps: MailServiceDeps): MailService {
         const s = await b.getSummary(ref);
         checkRef(ref, s);
         return { summary: s, raw: await b.fetchRaw(ref, cfg.maxMessageBytes) };
-      });
+      }, ref.folder);
       const opts = { clipChars: cfg.textClipChars, html: include?.html === true, headers: include?.headers === true };
       const mail = await parseMail(raw.raw, opts.html);
       const det = pgp.detectPgp(mail);
@@ -512,7 +527,7 @@ export function createMailService(deps: MailServiceDeps): MailService {
       if (block !== undefined && (!Number.isInteger(block) || block < 0 || block > 1000)) throw new MailError('invalid_argument', 'The block index is not valid.');
       const args = block === undefined ? { message: messageId, part: 'raw' } : { message: messageId, part: 'raw', block };
       const account = decryptGate(p, accountId, o, args);
-      const raw = await onConnection(account, 'getDecryptedRaw', 'read', o, b => b.fetchRaw(ref, cfg.maxMessageBytes));
+      const raw = await onConnection(account, 'getDecryptedRaw', 'read', o, b => b.fetchRaw(ref, cfg.maxMessageBytes), ref.folder);
       const mail = await parseMail(raw.raw, false);
       const det = pgp.detectPgp(mail);
       if (!pgp.hasDecryptableBody(det)) {
@@ -533,7 +548,7 @@ export function createMailService(deps: MailServiceDeps): MailService {
       const account = auditedGate(p, accountId, 'read', 'read', o, 'message.raw', args);
       const h = beginAudit(p, o, 'message.raw', account.id, args);
       try {
-        const raw = await onConnection(account, 'getRaw', 'read', o, b => b.fetchRaw(ref, cfg.maxMessageBytes));
+        const raw = await onConnection(account, 'getRaw', 'read', o, b => b.fetchRaw(ref, cfg.maxMessageBytes), ref.folder);
         h.done('ok');
         const result: BinaryResult = { bytes: raw.raw, content_type: 'message/rfc822', filename: null, sha256: sha256Hex(raw.raw) };
         return result;
@@ -551,7 +566,7 @@ export function createMailService(deps: MailServiceDeps): MailService {
       if (opts?.decrypt === true) {
         const args = { message: messageId, part: 'attachment', index };
         const account = decryptGate(p, accountId, o, args);
-        const raw = await onConnection(account, 'getAttachment', 'read', o, b => b.fetchRaw(ref, cfg.maxMessageBytes));
+        const raw = await onConnection(account, 'getAttachment', 'read', o, b => b.fetchRaw(ref, cfg.maxMessageBytes), ref.folder);
         const mail = await parseMail(raw.raw, false);
         const det = pgp.detectPgp(mail);
         if (!det.encrypted) {
@@ -564,7 +579,7 @@ export function createMailService(deps: MailServiceDeps): MailService {
       const account = auditedGate(p, accountId, 'read', 'read', o, 'message.attachment', args);
       const h = beginAudit(p, o, 'message.attachment', account.id, args);
       try {
-        const raw = await onConnection(account, 'getAttachment', 'read', o, b => b.fetchRaw(ref, cfg.maxMessageBytes));
+        const raw = await onConnection(account, 'getAttachment', 'read', o, b => b.fetchRaw(ref, cfg.maxMessageBytes), ref.folder);
         const result = await extractAttachment(raw.raw, index);
         h.done('ok');
         return result;
@@ -614,7 +629,7 @@ export function createMailService(deps: MailServiceDeps): MailService {
     async folderStatus(p, accountId, folder, o) {
       checkFolderPath(folder);
       const account = gate(p, accountId, 'read', 'read');
-      return onConnection(account, 'folderStatus', 'read', o, b => b.folderStatus(folder));
+      return onConnection(account, 'folderStatus', 'read', o, b => b.folderStatus(folder), folder);
     },
 
     async listSince(p, accountId, folder, afterUid, limit, headers, o) {
@@ -625,7 +640,7 @@ export function createMailService(deps: MailServiceDeps): MailService {
       const n = clampLimit(limit, DEFAULT_LIST_LIMIT, MAX_LIST_SINCE_LIMIT);
       const names = checkHeaderNames(headers ?? []);
       const account = gate(p, accountId, 'read', 'read');
-      const res = await onConnection(account, 'listSince', 'read', o, b => b.listSince(folder, afterUid, n, names));
+      const res = await onConnection(account, 'listSince', 'read', o, b => b.listSince(folder, afterUid, n, names), folder);
       return res.messages.filter(m => m.ref.uid > afterUid).slice(0, n).map(m => ({ ...withId(m), headers: m.headers }));
     },
 

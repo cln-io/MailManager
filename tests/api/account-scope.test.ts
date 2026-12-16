@@ -99,6 +99,9 @@ const CASES: Case[] = [
   { method: 'post', path: () => '/diagnose/storage/config/backup', keys: ['scopedAdmin'] },
   { method: 'get', path: () => '/diagnose/logs/history', keys: ['scopedAdmin'] },
   { method: 'get', path: () => '/diagnose/logs/history?account=hr', keys: ['scopedAdmin'] },
+  { method: 'post', path: () => '/diagnose/accounts/hr/trace', body: { minutes: 1 }, keys: ['scopedAdmin'] },
+  { method: 'get', path: () => '/diagnose/accounts/hr/trace', keys: ['scopedAdmin'] },
+  { method: 'delete', path: () => '/diagnose/accounts/hr/trace', keys: ['scopedAdmin'] },
   // the error log is scoped like audit: another account's group is "not found"
   { method: 'get', path: () => `/diagnose/errors/${eid}`, keys: ['scopedAdmin'] },
   { method: 'patch', path: () => `/diagnose/errors/${eid}`, body: { state: 'resolved' }, keys: ['scopedAdmin'] },

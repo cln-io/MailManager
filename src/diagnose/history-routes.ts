@@ -15,10 +15,11 @@
 import type { Request, Response, Router } from 'express';
 import { z } from 'zod';
 import { asyncRoute, parseBody, principalOf, requireRole, sendError } from '../api/http.js';
-import { MailError, type Deps, type Principal } from '../types.js';
+import { ACCOUNT_ID_RE, MailError, type Deps, type Principal } from '../types.js';
+import { MAX_TRACE_MINUTES } from './trace.js';
 import { errorCounts, ERROR_STATES, getErrorGroup, listErrorGroups, parseErrorListQuery, purgeErrorGroups, setErrorState, type ErrorScope } from './error-log.js';
 import { parseLogHistoryQuery, queryLogHistory } from './log-store.js';
-import { callerLogId } from '../log.js';
+import { callerLogId, log } from '../log.js';
 
 /** The accounts' creation times (the read-side filter of every per-account diag.db reader). */
 export function accountCreatedAt(deps: Deps): (id: string) => string | null {
@@ -143,4 +144,60 @@ export function registerHistoryRoutes(router: Router, deps: Deps, requireUnrestr
       }
     } catch (e) { sendError(res, e); }
   });
+
+  // ---- time-boxed mailbox trace (src/diagnose/trace.ts): unrestricted admin only, start / stop audited
+  const TraceBody = z.strictObject({ minutes: z.number().int().min(1).max(MAX_TRACE_MINUTES) });
+  const traceAccount = (req: Request): { id: string; created_at: string } => {
+    const id = String(req.params.id ?? '');
+    if (!ACCOUNT_ID_RE.test(id)) throw new MailError('invalid_argument', 'The account id is not valid.');
+    const a = deps.accounts.get(id);
+    if (!a) throw new MailError('account_not_found', 'The account does not exist.');
+    return { id, created_at: a.created_at };
+  };
+  const traceStore = (): NonNullable<Deps['diag']>['trace'] => {
+    if (!deps.diag) throw new MailError('not_configured', 'The diagnostics database is not open.');
+    return deps.diag.trace;
+  };
+
+  router.post('/diagnose/accounts/:id/trace', requireRole('admin'), requireUnrestricted, asyncRoute((req: Request, res: Response) => {
+    const p = principalOf(res);
+    const acct = traceAccount(req);
+    const body = parseBody(TraceBody, req);
+    const a = deps.audit.begin({ principal: p, via: 'rest', action: 'trace.start', accountId: acct.id, args: { minutes: body.minutes } });
+    try {
+      const t = traceStore().start(acct.id, body.minutes, callerLogId(p));
+      a.done('ok');
+      log.mail.info('mailbox trace started', { account: acct.id, trace: t.id, minutes: body.minutes, caller: callerLogId(p) });
+      res.status(201).json({ trace: t });
+    } catch (e) {
+      const conflict = (e as { code?: unknown }).code === 'conflict';
+      a.done('error', conflict ? 'conflict' : e instanceof MailError ? e.code : 'internal');
+      if (conflict) throw new MailError('conflict', 'A trace is already running for this account; stop it first or wait until it ends.');
+      throw e;
+    }
+  }));
+
+  router.delete('/diagnose/accounts/:id/trace', requireRole('admin'), requireUnrestricted, asyncRoute((req: Request, res: Response) => {
+    const p = principalOf(res);
+    const acct = traceAccount(req);
+    const a = deps.audit.begin({ principal: p, via: 'rest', action: 'trace.stop', accountId: acct.id, args: {} });
+    const t = traceStore().stop(acct.id);
+    if (!t) { a.done('error', 'not_found'); throw new MailError('not_found', 'No trace is running for this account.'); }
+    a.done('ok');
+    log.mail.info('mailbox trace stopped', { account: acct.id, trace: t.id, events: t.events, caller: callerLogId(p) });
+    res.json({ trace: t });
+  }));
+
+  router.get('/diagnose/accounts/:id/trace', requireRole('admin'), requireUnrestricted, asyncRoute((req: Request, res: Response) => {
+    const acct = traceAccount(req);
+    const after = req.query.after_id === undefined ? 0 : Number(req.query.after_id);
+    const limit = req.query.limit === undefined ? 500 : Number(req.query.limit);
+    if (!Number.isSafeInteger(after) || after < 0) throw new MailError('invalid_argument', 'after_id must be a non-negative integer.');
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000) throw new MailError('invalid_argument', 'limit must be 1-1000.');
+    const store = traceStore();
+    const t = store.latest(acct.id, acct.created_at);
+    const events = t ? store.events(t.id, after, limit) : [];
+    res.json({ trace: t, events, next_after_id: events.length === limit ? events[events.length - 1].id : null });
+  }));
+
 }

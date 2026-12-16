@@ -6,6 +6,8 @@
  *   - filled to twice the caps and pruned, the tables hold exactly the caps and the file stays under the ceiling;
  *   - auto_vacuum INCREMENTAL on a new file, the one-time switch of an old file, space given back after a prune.
  */
+import { createTokenizer } from '../src/diagnose/tokens.js';
+import { createTraceStore, MAX_EVENTS_TOTAL, MAX_TRACE_EVENTS, MAX_TRACES } from '../src/diagnose/trace.js';
 import { afterAll, describe, expect, it } from '@jest/globals';
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -264,6 +266,9 @@ describe('guard: no decision reads a pruned table', () => {
     'src/diagnose/report.ts#dbFacts': { n: 1, why: 'reporting: oldest_at' },
     'src/storage/ops.ts#fileStorageFacts': { n: 3, why: 'reporting (GET /diagnose/storage): row count, oldest and newest row time per table' },
     'src/diagnose/report.ts#auditTopSubs': { n: 1, why: 'reporting: the top actor subs of the last hour in the db_cap_audit finding' },
+    'src/diagnose/trace.ts#createTraceStore': { n: 2, why: 'the trace view itself: running traces on start (a pruned trace row simply ends that trace early: nothing is recorded, nothing else is decided) and one trace by id for a reply' },
+    'src/diagnose/trace.ts#events': { n: 1, why: 'listing (GET /diagnose/accounts/:id/trace)' },
+    'src/diagnose/trace.ts#latest': { n: 1, why: 'listing (the latest trace of an account)' },
     'src/rules/store.ts#listRuns': { n: 1, why: 'listing (REST / MCP / CLI / UI rule runs)' },
     'src/store/audit.ts#listAudit': { n: 1, why: 'listing (REST / MCP / CLI / UI audit)' },
     'src/store/audit.ts#createAuditLog': { n: 2, why: 'the two fold lookups: compact the view itself, decide nothing else' },
@@ -538,6 +543,15 @@ describe('diag.db: the true worst case (docs/SCOPE.md §9)', () => {
     }
     errors.flush();
     for (let i = 0; i < PROCESS_RUNS_MAX_ROWS + 50; i++) startProcessRun(db, { version: 'v'.repeat(60), git_sha: 'f'.repeat(40) }).end('stopped', 'SIGTERM');
+    // mailbox traces: more traces and events than the caps, every field at its longest
+    const tk = createTokenizer({ key: Buffer.alloc(32), stable: true });
+    const traces = createTraceStore(db, () => tk);
+    for (let t = 0; t < 8; t++) {
+      const acct = `a${String(t).padStart(39, 'b')}`;
+      traces.start(acct, 30, 'k'.repeat(200));
+      for (let i = 0; i < MAX_TRACE_EVENTS; i++) traces.record({ account_id: acct, op: `o${'p'.repeat(39)}`, ok: false, code: `c${'d'.repeat(39)}`, ms: 2_000_000_000, folder: `f${i}`, bytes_in: 2 ** 40 });
+      traces.stop(acct);
+    }
     pruneOld(db, { days: 30, auditMaxRows: 0, ruleRunsMaxRows: 0, logHistory: bounds });
     const count = (t: string): number => Number((db.prepare(`SELECT COUNT(*) AS n FROM ${t}`).get() as { n: number }).n);
     const logBytes = Number((db.prepare('SELECT SUM(bytes) AS n FROM log_lines').get() as { n: number }).n);
@@ -546,8 +560,10 @@ describe('diag.db: the true worst case (docs/SCOPE.md §9)', () => {
     expect(count('error_groups')).toBeLessThanOrEqual(ERROR_GROUPS_MAX_ROWS);
     expect(count('error_samples')).toBeLessThanOrEqual(ERROR_SAMPLES_MAX_ROWS);
     expect(count('process_runs')).toBeLessThanOrEqual(PROCESS_RUNS_MAX_ROWS);
+    expect(count('imap_trace_events')).toBeLessThanOrEqual(MAX_EVENTS_TOTAL + 500);
+    expect(count('imap_traces')).toBeLessThanOrEqual(MAX_TRACES);
     const bytes = fileBytes(db);
-    process.stdout.write(`db-size: diag.db at every cap with maximal rows: ${bytes} bytes (${(bytes / 1_048_576).toFixed(1)} MiB; log_lines ${count('log_lines')} rows / ${logBytes} line bytes, error_groups ${count('error_groups')}, error_samples ${count('error_samples')})\n`);
+    process.stdout.write(`db-size: diag.db at every cap with maximal rows: ${bytes} bytes (${(bytes / 1_048_576).toFixed(1)} MiB; log_lines ${count('log_lines')} rows / ${logBytes} line bytes, error_groups ${count('error_groups')}, error_samples ${count('error_samples')}, imap_trace_events ${count('imap_trace_events')})\n`);
     expect(bytes).toBeLessThan(DIAG_CEILING_BYTES);
     db.close();
   });

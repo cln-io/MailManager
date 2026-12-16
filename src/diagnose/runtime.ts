@@ -15,11 +15,15 @@ import { createErrorLog, topFrame, type ErrorLog } from './error-log.js';
 import { createLogStore, type LogStore } from './log-store.js';
 import { HEARTBEAT_MS, startProcessRun, type ProcessRun, type RunHandle } from './process-runs.js';
 import { currentRequestId, currentRunId } from './context.js';
+import { createTraceStore, type TraceStore } from './trace.js';
+import { processTokenizer } from './redact.js';
 
 export interface DiagRuntime {
   db: Db;
   logStore: LogStore;
   errorLog: ErrorLog;
+  /** Time-boxed mailbox traces (src/diagnose/trace.ts); MailService reports each operation to trace.record. */
+  trace: TraceStore;
   run: RunHandle | null;
   startedAt: number;
   /** Writes everything queued (log lines, error occurrences). */
@@ -43,6 +47,7 @@ export function createDiagRuntime(db: Db, opts: DiagRuntimeOptions): DiagRuntime
   const now = opts.now ?? Date.now;
   const logStore = createLogStore(db, opts.logHistory, { flushMs: opts.flushMs, now });
   const errorLog = createErrorLog(db, { version: opts.build.version, flushMs: opts.flushMs, now });
+  const trace = createTraceStore(db, processTokenizer, now);
   const untapLines = addLogTap(rec => logStore.push(rec));
   const untapErrors = addLogTap(rec => errorLog.push(rec));
   let run: RunHandle | null = null;
@@ -57,7 +62,7 @@ export function createDiagRuntime(db: Db, opts: DiagRuntimeOptions): DiagRuntime
     }
   }
   const rt: DiagRuntime = {
-    db, logStore, errorLog, run, startedAt: now(),
+    db, logStore, errorLog, trace, run, startedAt: now(),
     flush() { logStore.flush(); errorLog.flush(); },
     stop(reason) {
       if (beat) { clearInterval(beat); beat = null; }

@@ -169,12 +169,12 @@ export async function startHarness(opts: HarnessOptions = {}): Promise<Harness> 
   const audit = createAuditLog(dbs.audit, opts.now);
   const rules = createRuleStore(db, { history: dbs.history });
   const fake = createFakeMail();
-  const mail = createMailService({ config, accounts, audit, factory: opts.factory ?? fake.factory });
-  const engine = config.rules.enabled ? createRuleEngine({ config, accounts, rules, mail }) : null;
-  const webhooks = createWebhookRuntime({ config, db, accounts, mail }, opts.webhooks);
   // log history + error log on diag.db; no restart marker / crash hook (one process, many apps). Timers never fire in
   // a test (flushMs): tests call deps.diag.flush() before reading.
   const diag = createDiagRuntime(dbs.diag, { logHistory: config.logHistory, build: { version: 'test', git_sha: null }, flushMs: 3_600_000, ...(opts.now ? { now: opts.now } : {}) });
+  const mail = createMailService({ config, accounts, audit, factory: opts.factory ?? fake.factory, observe: ev => diag.trace.record(ev) });
+  const engine = config.rules.enabled ? createRuleEngine({ config, accounts, rules, mail }) : null;
+  const webhooks = createWebhookRuntime({ config, db, accounts, mail }, opts.webhooks);
   const deps: Deps = { config, db, dbs, accounts, rules, audit, mail, engine, webhooks, diag };
   let built: ReturnType<typeof createApp>;
   try {

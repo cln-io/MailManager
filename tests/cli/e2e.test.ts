@@ -257,6 +257,15 @@ describe('every CLI command against the real app', () => {
     expect(j.err).toContain('rate_limited');
   });
 
+  it('accounts trace: start, show, stop', async () => {
+    await both(['accounts', 'trace', 'soc', '--minutes', '5'], /trace \d+: running until/);
+    await cli(['folders', 'soc']);
+    await both(['accounts', 'trace', 'soc', '--show'], 'listFolders');
+    expect((await cli(['accounts', 'trace', 'soc', '--show', '--json'])).json.trace.active).toBe(true);
+    await both(['accounts', 'trace', 'soc', '--stop'], /ended/);
+    expect((await cli(['accounts', 'trace', 'soc'])).code).not.toBe(0);
+  });
+
   it('diagnose state', async () => {
     await both(['diagnose', 'state'], 'process:');
     const j = await cli(['diagnose', 'state', '--json']);

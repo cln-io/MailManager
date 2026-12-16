@@ -144,6 +144,7 @@ export function registerAccountRoutes(router: Router, deps: Deps): void {
       throw e;
     }
     await mail.drop(id);
+    if (removed) { try { deps.diag?.trace.stop(id); } catch { /* the trace row goes with the account's diag rows */ } }
     if (!removed) throw new MailError('account_not_found', 'account not found');
     log.api.info('account removed', { account: id });
     res.json({ ok: true });

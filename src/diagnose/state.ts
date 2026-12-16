@@ -49,6 +49,8 @@ export interface AccountState extends Section {
   };
   rules: { next_poll_at: string | null; in_flight: boolean; folders: FolderView[] } | null;
   webhooks: { next_poll_at: string | null; in_flight: boolean; folders: FolderView[] } | null;
+  /** A running mailbox trace (POST /diagnose/accounts/:id/trace), or null. */
+  trace: { id: number; expires_at: string; events: number; dropped: number } | null;
 }
 
 export interface DiagnoseState {
@@ -142,6 +144,12 @@ export function buildState(deps: Deps, nowMs: number = Date.now(), tk: Tokenizer
   const watchState = watcher?.state() ?? null;
 
   // ---- accounts
+  const traceOf = (id: string): AccountState['trace'] => {
+    try {
+      const t = deps.diag?.trace.active(id) ?? null;
+      return t ? { id: t.id, expires_at: t.expires_at, events: t.events, dropped: t.dropped } : null;
+    } catch { return null; }
+  };
   const accounts: AccountState[] = [];
   for (const a of deps.accounts.list()) {
     const c = conns[a.id];
@@ -166,7 +174,7 @@ export function buildState(deps: Deps, nowMs: number = Date.now(), tk: Tokenizer
     accounts.push({
       id: a.id, enabled: a.enabled,
       connection: { state, consecutive_failures: failures, last_error_code: lastErr, last_error_at: lastErrAt, last_ok_at: lastOk, last_used_at: c?.last_used_at ?? null },
-      rules: r, webhooks: w, summary, next_step: next,
+      rules: r, webhooks: w, trace: traceOf(a.id), summary, next_step: next,
     });
     if (next && state === 'failing') steps.push(`account ${a.id}: ${next}`);
   }

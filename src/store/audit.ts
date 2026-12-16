@@ -55,6 +55,8 @@ export const AUDIT_ACTIONS: Readonly<Record<string, { changes: boolean }>> = Obj
   'storage.checkpoint': { changes: false },
   'storage.backup': { changes: false },
   'errors.state': { changes: true },
+  'trace.start': { changes: true },
+  'trace.stop': { changes: true },
   'errors.purge': { changes: true },
   'errors.export': { changes: false },
 });

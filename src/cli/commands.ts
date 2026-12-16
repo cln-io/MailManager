@@ -571,6 +571,43 @@ export const COMMANDS: Command[] = [
       });
     },
   },
+  {
+    name: 'accounts trace', args: ['id'], summary: 'time-boxed mailbox trace: start (--minutes N), show (--show), stop (--stop) (unrestricted admin; audited)',
+    example: 'mailmanager accounts trace soc --minutes 10',
+    options: {
+      minutes: { type: 'string', arg: 'n', desc: 'start a trace for n minutes (1-30)' },
+      show: { type: 'boolean', desc: 'show the latest trace and its events' },
+      stop: { type: 'boolean', desc: 'stop the running trace' },
+      'after-id': { type: 'string', arg: 'id', desc: 'with --show: only events after this id' },
+    },
+    async run(ctx, [id], v) {
+      const minutes = int(v, 'minutes', 1, 30);
+      const picked = [minutes !== undefined, v.show === true, v.stop === true].filter(Boolean).length;
+      if (picked !== 1) throw usageError('give exactly one of --minutes N, --show, --stop');
+      type T = { id: number; active: boolean; started_at: string; expires_at: string; ended_at: string | null; events: number; dropped: number };
+      const line = (t: T): string => `trace ${clean(t.id)}: ${t.active ? `running until ${clean(t.expires_at)}` : `ended ${clean(t.ended_at)}`}, ${clean(t.events)} event(s)${t.dropped ? `, ${clean(t.dropped)} dropped` : ''}`;
+      if (minutes !== undefined) {
+        const r = await ctx.client.request('POST', `/diagnose/accounts/${enc(id)}/trace`, { body: { minutes } });
+        out(ctx, r.json, () => ctx.print(line(field<T>(r.json, 'trace', 'object'))));
+        return;
+      }
+      if (v.stop === true) {
+        const r = await ctx.client.request('DELETE', `/diagnose/accounts/${enc(id)}/trace`);
+        out(ctx, r.json, () => ctx.print(line(field<T>(r.json, 'trace', 'object'))));
+        return;
+      }
+      const r = await ctx.client.request('GET', `/diagnose/accounts/${enc(id)}/trace`, { query: { after_id: int(v, 'after-id', 0, Number.MAX_SAFE_INTEGER), limit: 1000 } });
+      out(ctx, r.json, () => {
+        const reply = r.json as { trace: T | null; events: Array<Record<string, unknown>>; next_after_id: number | null };
+        const events = field<Array<Record<string, unknown>>>(reply, 'events', 'array');
+        if (!reply.trace) { ctx.print('no trace for this account'); return; }
+        ctx.print(line(reply.trace));
+        ctx.printLines(table(['ID', 'AT', 'OP', 'STATUS', 'CODE', 'MS', 'BYTES_IN', 'FOLDER', 'REQUEST'],
+          events.map(e => [e.id, e.at, e.op, e.status, e.code ?? '-', e.ms, e.bytes_in ?? '-', e.folder ?? '-', e.request_id ?? e.run_id ?? '-']), { width: ctx.width, color: ctx.color, flex: 8 }));
+        if (reply.next_after_id !== null) ctx.print(`more: --after-id ${clean(reply.next_after_id)}`);
+      });
+    },
+  },
 
   // ---- folders and messages
   {
