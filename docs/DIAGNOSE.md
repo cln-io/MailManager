@@ -1,30 +1,119 @@
-# Remote diagnosis
+# Diagnosis
 
-Read-only routes under `/api/v1/diagnose` (plus three audited storage maintenance routes) for an operator who cannot shell into production. Everything they
-return is **paste-safe**: you can put the output in a ticket or a chat without leaking anything private.
-The CLI wraps them: `mailmanager whoami | diagnose | logs | accounts test <id>` (docs/CLI.md).
+How to find out what is wrong — remotely through the API, offline from the data directory, or from the container log
+— without a shell on the host and without anything private leaving the installation. Every answer below is
+**paste-safe**: it can go into a ticket or a chat. Code: `src/diagnose/`. Log lines: docs/LOGGING.md. CLI:
+docs/CLI.md.
 
-Code: `src/diagnose/` — `routes.ts` (wiring, `registerDiagnoseRoutes(router, deps)`), `handlers.ts` (the answers),
-`report.ts` (the report and its findings), `ring.ts` (`installLogRing(size)`), `redact.ts` (host tokens).
+## Start here: by symptom
+
+Each row names the first thing to run; most answers end in a `next_step` / `fix` that names the second.
+
+| Symptom | Run first | What tells you the cause |
+|---|---|---|
+| **Login to a mailbox fails** | `mailmanager accounts test <id>` (`POST /diagnose/accounts/:id/test`) | `stage` (credential / connect / tls / login / list) and `code`; `verdict` says whether it is the network (`dns-failed`, `refused`, `blocked`, `tls-error`) or the account. `account_no_credential` / `account_credential_unreadable` in `mailmanager diagnose` = the password entry or its file. Then `mailmanager diagnose network` for DNS / TCP / TLS / greeting per server, with the text of a firewall request |
+| **Mail does not show up for the caller** | `mailmanager diagnose state` | per account: connection (consecutive failures, last error code and time, last success), per folder the poll lag; a restricted caller sees only its accounts. For the exact mailbox calls: `mailmanager accounts trace <id> --minutes 10`, reproduce, then `--show` (op, ok, code, ms, bytes, folder as a token) |
+| **A rule did nothing** | `mailmanager rule-runs <account>` and `mailmanager diagnose state` (rules section) | the run list says matched / acted / skipped and why (writes off, allow_writes false, already moved); state shows the engine's last poll per account and its code; findings `writes_off_live_rule`, `rules_engine_off`, `rule_poll_failed` |
+| **A webhook was not delivered** | `mailmanager webhook-deliveries <account> --status failed` | the delivery's status, attempts, last status code / error code; the report's `webhooks` block per account (`by_state`: blocked_host / no_secret / engine_off; failing; dropped); `mailmanager webhooks test <account> <id>` sends one ping now |
+| **The service restarted** | `mailmanager diagnose state` (process section) or `mailmanager doctor` | the process runs: each start, how the previous run ended (`stopped` with the signal, `crashed` with the reason, `unclean` = killed: OOM, host restart), uptime; the error group `process crashing`; the log lines before the last heartbeat (`mailmanager logs history --until <time>`) |
+| **The API is down / answers 503** | `mailmanager doctor --data-dir /data` on the host or a copy of the volume | static checks (unknown variables, configuration errors by variable name, secret files missing / unreadable / not JSON, CA file, disk full, data directory not writable, clock), the database files (unreadable, newer schema, damaged), the last runs, the recent warn+ lines; exit code 1 = problems found |
+| **Something else failed, with a request id** | `mailmanager logs history --request-id <id>` | every line of that request; the id is in the error body, the CLI error line, the UI error toast and the `X-Request-Id` header |
+| **Need to hand it to someone** | `mailmanager diagnose bundle -o bundle.json` (or `mailmanager doctor --bundle -o bundle.json`) | one file with everything above, private values replaced by keyed tokens; you keep `mailmanager diagnose legend` to read the tokens back |
 
 ## Who may call what
 
-| Route | Who |
-|---|---|
-| `GET /api/v1/diagnose` | admin **without an account restriction** |
-| `GET /api/v1/diagnose/logs` | admin **without an account restriction** |
-| `POST /api/v1/diagnose/accounts/:id/test` | admin; the account must be in the caller's allow list (if it has one) |
-| `GET /api/v1/diagnose/whoami` | any authenticated caller |
-| `GET /api/v1/diagnose/storage` | admin **without an account restriction** |
-| `POST /api/v1/diagnose/storage/:db/vacuum` · `/checkpoint` · `/backup` | admin **without an account restriction**; audited (`storage.vacuum`, `storage.checkpoint`, `storage.backup`) |
+"Unrestricted admin" = role admin and no account allow list (`Principal.accounts === null`). A restricted caller
+never gets a line, row or section without an account id, nor one of another account; instance-level data (configuration,
+process, lines without an account) goes to unrestricted admins only.
 
-**Restricted admins.** An admin whose identity carries an account allow list (an API key with `accounts`, so
-`Principal.accounts` is not null) gets `403 forbidden` — "The diagnose report and log ring need an admin without an
-account restriction." — on the report and the log ring. Both are process-wide: the report covers configuration and
-the log ring holds lines of every account, and a line without an `account` field cannot be attributed, so the lines
-are not filtered per account; the whole route is refused instead. The account test passes the caller's identity
-unchanged to `MailService.testAccount`, which refuses an account outside the allow list (`403 forbidden`).
-`whoami` shows only the caller's own facts.
+| Route | Who | Restricted admin | Audited |
+|---|---|---|---|
+| `GET /diagnose/whoami` | any authenticated caller | own facts | no |
+| `GET /diagnose` (report) | unrestricted admin | 403 | no |
+| `GET /diagnose/state` | admin | its accounts only; instance sections `null`, `scoped: true` | no |
+| `GET /diagnose/network` | admin | the IMAP servers of its accounts only | no (logged: `network check`, counts) |
+| `POST /diagnose/accounts/:id/test` | admin (and read/write callers through `/accounts/:id/test`) | its accounts | no |
+| `POST\|GET\|DELETE /diagnose/accounts/:id/trace` | unrestricted admin | 403 | start / stop (`trace.start`, `trace.stop`) |
+| `GET /diagnose/logs` (ring) | unrestricted admin | 403 | no |
+| `GET /diagnose/logs/history` | unrestricted admin | 403 | no |
+| `GET /diagnose/errors`, `/errors/:id` | admin | groups of its accounts only (never `''` instance groups) | no |
+| `PATCH /diagnose/errors/:id`, `DELETE /diagnose/errors` | admin | its groups only | yes (`errors.state` / `errors.purge`) |
+| `GET /diagnose/errors/export` | admin | its groups only | yes (`errors.export`) |
+| `GET /diagnose/storage` | unrestricted admin | 403 | no |
+| `POST /diagnose/storage/:db/vacuum\|checkpoint\|backup` | unrestricted admin | 403 | yes (`storage.*`) |
+| `GET /diagnose/bundle` | unrestricted admin | 403 | yes (`diagnose.bundle`) |
+| `GET /diagnose/bundle/legend` | unrestricted admin | 403 | yes (`diagnose.legend`) |
+| `POST /ui/api/v1/client-errors` | a UI session (proxy secret) | — | no (an error group, quota-limited) |
+| `mailmanager doctor` (offline) | whoever can read the data volume | — | no (writes nothing) |
+
+`tests/api/account-scope.test.ts` holds every route of this table against a restricted admin.
+
+## Remote: state, network, trace
+
+**`GET /diagnose/state`** — what the server is doing now: per account the connection (`connected`,
+`consecutive_failures`, `last_error_code` / `last_error_at`, `last_ok_at`), the folders it watches with their poll
+lag, the trace if one runs; the rule engine and webhook watcher / sender progress; the process (uptime, event loop
+delay, memory, the previous run's end); the diagnostics stores. Every section has a `summary` and a `next_step`.
+
+**`GET /diagnose/network`** — for every IMAP server of the accounts (and the OIDC issuer / JWKS, webhook hosts):
+DNS, TCP, TLS (certificate trusted? names match? expiry), the IMAP greeting, STARTTLS where configured. A `verdict`
+per target (`reachable`, `dns-failed`, `refused`, `blocked` = timed out, `tls-error`, `unknown`) and, when blocked,
+the text of a firewall request (destination token, port). One check at a time (`409 conflict`), at most one per
+10 s (`429 rate_limited`). Hosts appear as `host-<8 hex>` tokens.
+
+**Mailbox trace** — `POST /diagnose/accounts/:id/trace {"minutes": 1-30}` records every mailbox call of that
+account (op, ok, code, ms, bytes in, the folder as a token; never a subject, address or body) until it expires or
+`DELETE` stops it; `GET` reads the latest trace and its events (`after_id` pages). At most 5,000 events per trace,
+200 traces, 20,000 events in total; a running trace survives a restart.
+
+## Remote: logs and errors
+
+**`GET /diagnose/logs/history`** — the persisted copy of the log lines in `diag.db` (`MAILMANAGER_LOG_HISTORY_*`,
+bounded by lines and bytes): filters `level`, `ch`, `account`, `request_id`, `run_id`, `since`, `until`, `grep`
+(message text), keyset paging `before_id`; `format=ndjson`. The lines are those of the container log (docs/LOGGING.md).
+
+**Error log** — `GET /diagnose/errors`: every warn/error line grouped by cause (fingerprint of channel, code and
+message template) per account scope, with count, first / last seen, state (`open` / `acknowledged` / `resolved`; a
+resolved group reopens when it happens again) and up to five samples (fields, request / run id). `PATCH` changes the
+state, `DELETE ?state=` purges, `/export` gives NDJSON. The UI's Errors panel and `mailmanager errors …` read the same.
+UI script errors arrive through `POST /ui/api/v1/client-errors` (quota-limited, fixed fields).
+
+## Remote: the bundle and its legend
+
+`GET /diagnose/bundle` (CLI `mailmanager diagnose bundle -o file`) is one JSON document (`format:
+mailmanager-diagnostic-bundle/1`) with: build, configuration variables (name, set / unset, secret — never a value),
+findings sorted errors first with their next step, the report, state, storage, the last network check
+(`?network=1` runs a fresh one), error groups, recent log lines (warn and above; `?logs=all&since=<iso>` for all),
+process runs, audit counts of the last 7 days by action / outcome / actor kind, schema versions.
+
+Private values are replaced by **keyed tokens**: `acct-`, `host-`, `user-`, `folder-`, `caller-`, `hook-`, `pgp-`,
+`text-` + 8 hex, an HMAC-SHA256 with a per-install key kept in `config.db`, so the same value always gives the same
+token on this installation (two bundles can be compared) and a token cannot be reversed or looked up against a list
+without the key. Known values of the installation (account ids, names, hosts, user names, rule and webhook folders,
+webhook URLs, callers in the audit log, API key names) are replaced wherever they appear; then generic shapes: URLs
+(host token, path `[path]`), e-mail and IP addresses, domain names, PGP key ids; then the secret scrub below.
+`GET /diagnose/bundle/legend` (CLI `mailmanager diagnose legend`) maps each token back to its value. It is never part
+of a bundle; keep it to yourself and read the tokens of a bundle someone sends back.
+
+## Offline: `mailmanager doctor`
+
+For a server that does not start, crashes in a loop, or cannot be reached: run the image's CLI against the data
+volume (the container's own, or a copy).
+
+```sh
+docker run --rm -v mailmanager_data:/data:ro --env-file mailmanager.env <image> mailmanager doctor --data-dir /data
+docker run --rm -v mailmanager_data:/data:ro --env-file mailmanager.env <image> mailmanager doctor --data-dir /data --bundle > bundle.json
+```
+
+It opens every database file read-only (a file with a write-ahead log through a read-only connection, so it reads
+next to a running server; otherwise as `immutable`, so not even a `-shm` file is created). It never migrates and
+never writes: it works on a read-only volume, a read-only root filesystem and a `chmod 0444` copy. With the
+server's environment (`--env-file`) it also checks the configuration: unknown or misspelled variable names, the
+configuration errors (by variable name), each secret file present, readable and parseable (never its content), the
+CA file, the data directory writable and its free space, and the clock against the newest stored time.
+`--quick-check` runs `PRAGMA quick_check` on every file. `--bundle [-o file]` writes the same bundle format
+(`source: doctor`; report and network are absent, state is the doctor's view). Exit codes: `0` no problem found, `1`
+at least one error finding, `2` usage, `4` no database file could be read.
 
 ## What each route returns
 
@@ -144,8 +233,8 @@ transaction, a lock held elsewhere), `400 invalid_argument` for another name.
 
 ## What these routes never return
 
-Host names (only `host-<8 hex>` tokens: an HMAC with a key drawn at process start, so equal hosts give equal tokens
-within one run, the token cannot be looked up against a list of host names, and it changes on restart), IMAP user
+Host names (only `host-<8 hex>` tokens: an HMAC with the per-install key in `config.db`, so equal hosts give equal
+tokens on this installation and the token cannot be looked up against a list of host names without the key), IMAP user
 names, passwords, API keys or tokens, any environment variable's value, mail addresses, subjects, bodies, folder
 names, URLs, free-text problem lines, PGP key material, passphrases, fingerprints or key ids. Each reply is built field by field from allow-listed values (ids, booleans,
 counts, error codes, ISO times, variable names); nothing is spread from a database row or a config object, so a field

@@ -27,7 +27,9 @@ docs/KNOWN-GAPS.md. Free software under the GNU AGPL, version 3 or later (see [L
 - **Web UI** (`/ui`, off by default): accounts, mail, rules, rule runs, audit and diagnose in the browser, behind
   Authentik forward auth plus a proxy secret (docs/UI.md).
 - **CLI** `mailmanager` (also inside the container) and an admin-only diagnose API for an operator who cannot shell
-  into production.
+  into production: live state, network checks with a firewall-request text, a time-boxed mailbox trace, persisted
+  log history, an error log grouped by cause, request ids end to end, and a paste-safe bundle with keyed tokens.
+- **Offline doctor** `mailmanager doctor`: reads the data volume read-only when the server does not start (docs/DIAGNOSE.md).
 
 The contract — behaviour, routes, defaults — is docs/SCOPE.md.
 
@@ -184,7 +186,7 @@ ignored.
 | `MAILMANAGER_AUDIT_MIN_KEEP_HOURS` | `24` | the audit row cap never removes a row younger than this many hours (0 = no floor; 0-8760); the `audit` log channel is the full record |
 | `MAILMANAGER_AUDIT_HARD_MAX_ROWS` | `50000` | hard ceiling of the audit table the floor cannot override (default 10 × MAILMANAGER_AUDIT_MAX_ROWS; at least that cap; 0 not allowed); dropping rows inside the floor logs an error |
 | `MAILMANAGER_RULE_RUNS_MAX_ROWS` | `5000` | newest rule_runs rows kept (0 = no cap); pruned at start, daily and every 500 inserts |
-| `MAILMANAGER_LOG_HISTORY_MAX_LINES` | `20000` | log lines kept in diag.db for GET /api/v1/diagnose/logs?source=history (0 = no history, the ring only; up to 1000000) |
+| `MAILMANAGER_LOG_HISTORY_MAX_LINES` | `20000` | log lines kept in diag.db for GET /api/v1/diagnose/logs/history (0 = no history, the ring only; up to 1000000) |
 | `MAILMANAGER_LOG_HISTORY_DAYS` | `7` | days of log history (and IMAP traces) kept in diag.db (1-365) |
 | `MAILMANAGER_LOG_HISTORY_MAX_BYTES` | `16777216` | bytes of stored log lines kept in diag.db (1 MiB - 1 GiB) |
 | `MAILMANAGER_LOG_RING_SIZE` | `2000` | recent log lines kept in memory for GET /api/v1/diagnose/logs (0 = off; 1-50000, below 100 counts as 100) |

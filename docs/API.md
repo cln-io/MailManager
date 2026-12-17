@@ -588,6 +588,14 @@ docs/DIAGNOSE.md.
 | `POST /api/v1/diagnose/storage/:db/vacuum` | admin, unrestricted, audited | `VACUUM` of `config` / `history` / `audit` / `diag`; reply `{ db, ms, bytes_before, bytes_after }`; `409 conflict` while busy |
 | `POST /api/v1/diagnose/storage/:db/checkpoint` | admin, unrestricted, audited | `wal_checkpoint(TRUNCATE)`; reply `{ db, ms, busy, log_frames, checkpointed }`; `409` while busy |
 | `POST /api/v1/diagnose/storage/:db/backup` | admin, unrestricted, audited | `VACUUM INTO <db>.backup-<UTC>.db` in the data directory; reply `{ db, file, bytes, ms }`; `409` while busy, in memory, or at five backups |
+| `GET /api/v1/diagnose/state` | admin (restricted: its accounts only) | what the process is doing now: per account connection health and folder poll lag, rules / webhooks progress, process and diagnostics stores; each section with `summary` and `next_step` |
+| `GET /api/v1/diagnose/network` | admin (restricted: its IMAP servers only) | DNS / TCP / TLS / greeting per target with a `verdict` and a firewall-request text; one at a time (`409`), one per 10 s (`429`) |
+| `POST\|GET\|DELETE /api/v1/diagnose/accounts/:id/trace` | admin, unrestricted; start / stop audited | time-boxed mailbox trace (`{"minutes": 1-30}`): op, ok, code, ms, bytes, folder token per call; `GET` pages with `after_id` |
+| `GET /api/v1/diagnose/logs/history` | admin, unrestricted | the log lines persisted in diag.db: `level`, `ch`, `account`, `request_id`, `run_id`, `since`, `until`, `grep`, `before_id`, `limit`, `format=ndjson` |
+| `GET /api/v1/diagnose/errors` · `/errors/:id` | admin (restricted: its accounts' groups) | the error log grouped by cause: counts, state, samples |
+| `PATCH /api/v1/diagnose/errors/:id` · `DELETE /api/v1/diagnose/errors?state=` · `GET …/errors/export` | admin (scoped), audited | change state (`acknowledged` / `resolved` / `open`), purge, NDJSON export |
+| `GET /api/v1/diagnose/bundle` | admin, unrestricted, audited | the paste-safe bundle (`?network=1`, `?logs=warn\|all`, `?since=`); attachment |
+| `GET /api/v1/diagnose/bundle/legend` | admin, unrestricted, audited | token → value of this installation; never paste it |
 
 ---
 

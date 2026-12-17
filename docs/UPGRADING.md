@@ -78,6 +78,17 @@ account (or to none: an instance-level error), so groups of schema 1 that may mi
 The error log starts empty; the log history, restart markers and traces in diag.db are kept. diag.db holds no state
 any decision depends on, so nothing else changes.
 
+**If the upgraded service does not start.** Run the offline check against the data volume (read-only; it never
+migrates or writes, and it works next to a running or crash-looping container):
+`docker run --rm -v <data volume>:/data:ro --env-file <the service's env> <image> mailmanager doctor --data-dir /data`.
+It names a file it cannot open, a schema newer than the image (`db_newer`: run the newer release or restore the
+backup), an unfinished split, configuration and secret-file problems, and how the last runs ended. `--bundle -o
+bundle.json` writes a paste-safe file for a ticket (docs/DIAGNOSE.md).
+
+**Per-install token key.** The first start of this release writes one row `diag_token_key` into the `settings` table
+of config.db: the key of the diagnose tokens (`host-…`, `acct-…`). It never leaves the server (the bundle scrub
+removes it); deleting the row only makes later tokens differ from earlier ones.
+
 # Toolchain: Node, npm packages, actions, base image
 
 State on 2026-12-16: Node **26.15.0** (the 26 line is the current LTS, "Lithium"; Node 27 exists only as an alpha),

@@ -38,7 +38,7 @@ export const ENV_VARS: readonly EnvVar[] = [
   { name: 'MAILMANAGER_AUDIT_MIN_KEEP_HOURS', default: '24', meaning: 'the audit row cap never removes a row younger than this many hours (0 = no floor; 0-8760); the `audit` log channel is the full record' },
   { name: 'MAILMANAGER_AUDIT_HARD_MAX_ROWS', default: '50000', meaning: 'hard ceiling of the audit table the floor cannot override (default 10 × MAILMANAGER_AUDIT_MAX_ROWS; at least that cap; 0 not allowed); dropping rows inside the floor logs an error' },
   { name: 'MAILMANAGER_RULE_RUNS_MAX_ROWS', default: '5000', meaning: 'newest rule_runs rows kept (0 = no cap); pruned at start, daily and every 500 inserts' },
-  { name: 'MAILMANAGER_LOG_HISTORY_MAX_LINES', default: '20000', meaning: 'log lines kept in diag.db for GET /api/v1/diagnose/logs?source=history (0 = no history, the ring only; up to 1000000)' },
+  { name: 'MAILMANAGER_LOG_HISTORY_MAX_LINES', default: '20000', meaning: 'log lines kept in diag.db for GET /api/v1/diagnose/logs/history (0 = no history, the ring only; up to 1000000)' },
   { name: 'MAILMANAGER_LOG_HISTORY_DAYS', default: '7', meaning: 'days of log history (and IMAP traces) kept in diag.db (1-365)' },
   { name: 'MAILMANAGER_LOG_HISTORY_MAX_BYTES', default: '16777216', meaning: 'bytes of stored log lines kept in diag.db (1 MiB - 1 GiB)' },
   { name: 'MAILMANAGER_LOG_RING_SIZE', default: '2000', meaning: 'recent log lines kept in memory for GET /api/v1/diagnose/logs (0 = off; 1-50000, below 100 counts as 100)' },
