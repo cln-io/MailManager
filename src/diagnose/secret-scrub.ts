@@ -25,8 +25,11 @@ export interface ResolvedSecrets {
   usernameForms: string[];
 }
 
-/** Leaves of a JSON secret that are labels, not secrets (API key name / role / accounts). */
-const LABEL_KEYS = new Set(['name', 'role', 'accounts']);
+/**
+ * The label fields of ONE element of MAILMANAGER_API_KEYS (name / role / accounts): the only leaves of any secret
+ * document that are not secret. Everywhere else every string leaf is secret, whatever its property name.
+ */
+const API_KEY_LABELS = new Set(['name', 'role', 'accounts']);
 
 function b64Forms(s: string): string[] {
   const out: string[] = [];
@@ -68,21 +71,37 @@ export function resolveSecrets(env: NodeJS.ProcessEnv, extra: string[] = []): Re
   const unreadable: string[] = [];
   const fromJson = (text: string, name: string): void => {
     let parsed: unknown;
-    try { parsed = JSON.parse(text); } catch { return; }
-    if (name === 'MAILMANAGER_IMAP_CREDENTIALS' && parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      for (const k of Object.keys(parsed)) { const at = k.lastIndexOf('@'); if (at > 0) usernames.push(k.slice(0, at)); }
-    }
-    const walk = (v: unknown, key?: string): void => {
-      if (key !== undefined && LABEL_KEYS.has(key)) return;
+    // unparseable: the raw text (already listed) and each of its lines are secret — fail closed
+    try { parsed = JSON.parse(text); } catch { for (const line of text.split(/\r?\n/)) values.push(line); return; }
+    // every string leaf is secret (a file path: its CONTENT too), whatever the property is called
+    const walk = (v: unknown): void => {
       if (typeof v === 'string') {
+        values.push(v);
         if (v.startsWith('/')) {
           const f = readSecretFile(v);
           if ('value' in f) values.push(f.value);
           else if (!unreadable.includes(name)) unreadable.push(name);
-        } else values.push(v);
-      } else if (Array.isArray(v)) v.forEach(x => walk(x));
-      else if (v && typeof v === 'object') for (const [k, x] of Object.entries(v)) walk(x, k);
+        }
+      } else if (Array.isArray(v)) v.forEach(walk);
+      else if (v && typeof v === 'object') Object.values(v).forEach(walk);
     };
+    if (name === 'MAILMANAGER_API_KEYS' && Array.isArray(parsed)) {
+      // schema: [{ name, key, role, accounts? }] — the three labels of each element are skipped, nothing else
+      for (const el of parsed) {
+        if (el && typeof el === 'object' && !Array.isArray(el)) {
+          for (const [k, x] of Object.entries(el)) if (!API_KEY_LABELS.has(k)) walk(x);
+        } else walk(el);
+      }
+      return;
+    }
+    if (name === 'MAILMANAGER_IMAP_CREDENTIALS' && parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      // the map keys (user@host, optional :port) are identifiers: tokenized by the bundle, removed after it
+      for (const k of Object.keys(parsed)) {
+        usernames.push(k);
+        const at = k.lastIndexOf('@');
+        if (at > 0) usernames.push(k.slice(0, at));
+      }
+    }
     walk(parsed);
   };
   for (const name of SECRET_VARS) {

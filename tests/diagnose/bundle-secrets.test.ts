@@ -13,6 +13,7 @@ import path from 'node:path';
 import { afterAll, describe, expect, it } from '@jest/globals';
 import request from 'supertest';
 import { doctorBundle, runDoctor } from '../../src/diagnose/doctor.js';
+import { resolveSecrets, scrubSecrets } from '../../src/diagnose/secret-scrub.js';
 import { API_KEYS, SEED_PASSWORDS, startHarness, type Harness } from '../helpers/app.js';
 
 const S = {
@@ -140,5 +141,32 @@ describe('a secret file doctor cannot read', () => {
       // the 38-character signing secret still goes by the long-opaque-string rule
       expect(JSON.stringify(b)).not.toContain(S.hookSecret);
     } finally { d.close(); }
+  });
+});
+
+describe('resolveSecrets: schema-aware per secret document', () => {
+  const N = { imapName: 'imap name canary 1', imapRole: 'imap role canary 2', hookName: 'hook name canary 3', hookAccounts: 'hook accounts canary 4', pgpName: 'pgp name canary 5', pgpRole: 'pgp role canary 6', apiOther: 'api other field canary 7' };
+  const hit = (forms: string[], v: string): boolean => scrubSecrets(`x ${v} y`, forms) !== `x ${v} y`;
+
+  it('properties named name / role / accounts are secret everywhere except the API key labels', () => {
+    const r = resolveSecrets({
+      SECRETS_DIR: '/nonexistent-secrets-dir',
+      MAILMANAGER_IMAP_CREDENTIALS: JSON.stringify({ 'u@imap.example.test': { name: N.imapName, role: N.imapRole } }),
+      MAILMANAGER_WEBHOOK_SECRETS: JSON.stringify({ '*': { name: N.hookName, accounts: [N.hookAccounts] } }),
+      MAILMANAGER_PGP_KEYS: JSON.stringify({ soc: { name: N.pgpName, role: N.pgpRole } }),
+      MAILMANAGER_API_KEYS: JSON.stringify([{ name: 'readable-label', role: 'admin', accounts: ['soc'], key: S.apiKey, other: N.apiOther }]),
+    });
+    for (const [k, v] of Object.entries(N)) expect({ k, scrubbed: hit(r.forms, v) }).toEqual({ k, scrubbed: true });
+    expect(hit(r.forms, S.apiKey)).toBe(true);
+    expect(hit(r.forms, 'readable-label')).toBe(false);
+    expect(r.usernameForms).toEqual(expect.arrayContaining(['u@imap.example.test']));
+  });
+
+  it('an unparseable document: the raw text and each line are secret', () => {
+    const raw = 'not json canary line one\nsecond canary line two';
+    const r = resolveSecrets({ SECRETS_DIR: '/nonexistent-secrets-dir', MAILMANAGER_WEBHOOK_SECRETS: raw });
+    expect(hit(r.forms, raw)).toBe(true);
+    expect(hit(r.forms, 'second canary line two')).toBe(true);
+    expect(hit(r.forms, 'not json canary line one')).toBe(true);
   });
 });
