@@ -25,6 +25,9 @@ import {
 
 /** Asymmetric JWS algorithms only: HS* (signed with a shared secret) and `none` are never accepted. */
 export const ASYMMETRIC_ALGS = ['RS256', 'RS384', 'RS512', 'PS256', 'PS384', 'PS512', 'ES256', 'ES384', 'ES512', 'EdDSA'] as const;
+/** Channels a LOG_LEVEL_<CHANNEL> variable can set (not `audit`: the audit record is never dropped). */
+export const LOG_LEVEL_CHANNELS = ['app', 'api', 'mcp', 'tool', 'mail', 'rules', 'auth', 'db', 'webhooks'] as const;
+export const DEFAULT_SLOW_OP_MS = 5_000;
 export const DEFAULT_ALGS = ['RS256', 'ES256'];
 /** The scopes the provider is set up with, advertised in the protected-resource metadata. */
 export const STANDARD_SCOPES = ['openid', 'email', 'profile', 'offline_access'];
@@ -312,6 +315,18 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const levels = ['debug', 'info', 'warn', 'error'] as const;
   const logLevel = levels.find(l => l === levelRaw) ?? 'info';
   if (levelRaw && !levels.some(l => l === levelRaw)) errors.push(`LOG_LEVEL="${levelRaw.slice(0, 20)}" is not one of ${levels.join(', ')}`);
+  const logChannelLevels: Config['logChannelLevels'] = {};
+  for (const ch of LOG_LEVEL_CHANNELS) {
+    const name = `LOG_LEVEL_${ch.toUpperCase()}`;
+    const raw = (env[name] ?? '').trim().toLowerCase();
+    if (!raw) continue;
+    const l = levels.find(x => x === raw);
+    if (l) logChannelLevels[ch] = l; else errors.push(`${name}="${raw.slice(0, 20)}" is not one of ${levels.join(', ')}`);
+  }
+  const formatRaw = (env.LOG_FORMAT ?? '').trim().toLowerCase();
+  const logFormat: Config['logFormat'] = formatRaw === 'pretty' ? 'pretty' : 'json';
+  if (formatRaw && formatRaw !== 'json' && formatRaw !== 'pretty') errors.push(`LOG_FORMAT="${formatRaw.slice(0, 20)}" is not json or pretty`);
+  const slowOpMs = intSetting(env, 'MAILMANAGER_SLOW_OP_MS', DEFAULT_SLOW_OP_MS, 0, 3_600_000, errors);
   const dbPath = (env.MAILMANAGER_DB_PATH ?? '').trim() || '/data/mailmanager.db';
   const dbPaths = databasePaths(dbPath, {
     config: env.MAILMANAGER_CONFIG_DB_PATH, history: env.MAILMANAGER_HISTORY_DB_PATH, audit: env.MAILMANAGER_AUDIT_DB_PATH, diag: env.MAILMANAGER_DIAG_DB_PATH,
@@ -514,7 +529,7 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): Config {
   // Fail closed: an unknown MAILMANAGER_* variable (retired name, typo) is an error, named but never echoed
   for (const name of unknownServerVars(env)) errors.push(`${name} is not a setting of this server (retired name or typo?); remove or rename it`);
 
-  const config: Config = { port, logLevel, dbPath, dbPaths, retentionDays, auditMaxRows, auditMinKeepHours, auditHardMaxRows, ruleRunsMaxRows, logRingSize, logHistory, sourceUrl, auth, api, mail, rules, mcp, ui, webhooks, errors, mcpErrors, uiErrors, warnings };
+  const config: Config = { port, logLevel, logChannelLevels, logFormat, slowOpMs, dbPath, dbPaths, retentionDays, auditMaxRows, auditMinKeepHours, auditHardMaxRows, ruleRunsMaxRows, logRingSize, logHistory, sourceUrl, auth, api, mail, rules, mcp, ui, webhooks, errors, mcpErrors, uiErrors, warnings };
   configSources.set(config, { apiKeys: keysSecret.source, imapCredentials: credSecret.source, uiProxySecret: uiSecret.source, pgpKeys: pgpSecret.source, webhookSecrets: secretSource(env, 'MAILMANAGER_WEBHOOK_SECRETS') });
   return config;
 }

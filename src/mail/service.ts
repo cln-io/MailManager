@@ -22,7 +22,7 @@ import {
   type MessageDetail, type MessagePage, type PgpInfo, type MessageQuery, type MessageRef, type MessageSummary, type Principal,
   type Role, type WriteResult, type BackendSummary,
 } from '../types.js';
-import { log } from '../log.js';
+import { isSlow, log } from '../log.js';
 import { asMailError, causeCode, stageOfOpenError, StagedMailError } from './errors.js';
 import { decodeMessageId, encodeMessageId } from './message-id.js';
 import { extractAttachment, parseMail, partsOf, sha256Hex } from './parse.js';
@@ -280,7 +280,9 @@ export function createMailService(deps: MailServiceDeps): MailService {
         }
       }));
       noteOk(account.id);
-      log.mail.debug('mailbox call', { account: account.id, op, ms: Date.now() - t0 });
+      const ms = Date.now() - t0;
+      if (isSlow(ms)) log.mail.warn('slow mailbox call', { account: account.id, op, ms, slow: true });
+      else log.mail.debug('mailbox call', { account: account.id, op, ms });
       observed({ account_id: account.id, op, ok: true, code: null, ms: Date.now() - t0, folder: folder ?? null, bytes_in: bytesOf(result) });
       return result;
     } catch (e) {

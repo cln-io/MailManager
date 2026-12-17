@@ -8,7 +8,7 @@
  */
 import { installLogRing } from './diagnose/ring.js';
 import { configSources, readConfig } from './config.js';
-import { log, setLogLevel } from './log.js';
+import { log, setChannelLevels, setLogFormat, setLogLevel, setSlowOpMs } from './log.js';
 import { closeDatabases } from './db.js';
 import { openStorage, pruneAll } from './storage/boot.js';
 import { buildInfo } from './build-info.js';
@@ -30,6 +30,9 @@ const config = readConfig(process.env);
 // before any startup line, so GET /diagnose/logs shows them (readConfig itself logs nothing)
 installLogRing(config.logRingSize);
 setLogLevel(config.logLevel);
+setChannelLevels(config.logChannelLevels ?? {});
+setSlowOpMs(config.slowOpMs ?? 0);
+if (setLogFormat(config.logFormat ?? 'json') !== config.logFormat) log.app.warn('LOG_FORMAT=pretty ignored: stdout is not a terminal (JSON lines are written)');
 for (const w of config.warnings) log.app.warn(w);
 if (config.errors.length) log.app.error('configuration has errors: /api and /mcp answer 503', { problems: config.errors });
 if (config.mcp.enabled && config.mcpErrors.length) log.app.error('MCP configuration has errors: /mcp answers 503', { problems: config.mcpErrors });
@@ -80,6 +83,8 @@ const server = app.listen(config.port, () => {
     oidc: config.auth.oidcConfigured, api_keys: config.auth.apiKeys.length,
     api_keys_source: sources?.apiKeys ?? 'unset', imap_credentials_source: sources?.imapCredentials ?? 'unset',
     accounts: accounts.list().length, db: config.dbPath === ':memory:' ? 'memory' : 'files',
+    log_level: config.logLevel, log_channel_levels: config.logChannelLevels ?? {}, log_format: config.logFormat ?? 'json', slow_op_ms: config.slowOpMs ?? 0,
+    config_warnings: config.warnings.length, config_errors: config.errors.length,
   });
   engine?.start();
   if (webhooks.watcher) {

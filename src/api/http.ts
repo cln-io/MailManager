@@ -13,7 +13,7 @@ import express from 'express';
 import type { NextFunction, Request, RequestHandler, Response } from 'express';
 import { z } from 'zod';
 import { hostnameOf } from '../config.js';
-import { callerLogId, log, safe } from '../log.js';
+import { callerLogId, isSlow, log, safe } from '../log.js';
 import { currentRequestId } from '../diagnose/context.js';
 import { isApiKeyBearer, matchApiKey, principalFromClaims, principalMayAccess, roleFromGroups, type RoleRule } from '../auth/principal.js';
 import { TokenError, type TokenVerifier } from '../auth/token.js';
@@ -284,9 +284,13 @@ export function accessLog(): RequestHandler {
       logged = true;
       const route = req.route?.path ? `${req.baseUrl}${String(req.route.path)}` : '(unmatched)';
       const p = res.locals.principal as Principal | undefined;
-      log.api.info('request', {
-        method: safe(req.method, 10), route, status: res.statusCode, ms: Date.now() - started,
+      const ms = Date.now() - started;
+      const slow = isSlow(ms);
+      // a 5xx or a slow request is a warn line (same fields), so LOG_LEVEL=warn still shows it
+      log.api[res.statusCode >= 500 || slow ? 'warn' : 'info']('request', {
+        method: safe(req.method, 10), route, status: res.statusCode, ms,
         ...(p ? { caller: callerLogId(p), kind: p.kind } : {}),
+        ...(slow ? { slow: true } : {}),
       });
     };
     res.on('finish', line);

@@ -141,6 +141,7 @@ Message ids are opaque (`m_…`); take them from a list reply, never build them.
 | docs/WEBHOOKS.md | webhooks: turning them on, payload, signature check (Node / Python), retries, the host allow list |
 | docs/CLI.md | the `mailmanager` command line |
 | docs/DIAGNOSE.md | the diagnose API, symptom → fix |
+| docs/LOGGING.md | the log line schema, levels per channel, slow-operation lines, grep recipes |
 | docs/TESTING.md | the three test layers (unit on the fake, integration on Dovecot, live check) and what each does not prove |
 | docs/LIVE-CHECK.md | the read-only check against a real mailbox, and what is not verified against real servers |
 | deploy/swarm/mailmanager.md | the Swarm stack: deploy, secrets, rotation |
@@ -161,6 +162,17 @@ ignored.
 |---|---|---|
 | `PORT` | `3000` | HTTP port |
 | `LOG_LEVEL` | `info` | debug / info / warn / error |
+| `LOG_LEVEL_APP` | `(LOG_LEVEL)` | level of the app channel only (debug / info / warn / error), over LOG_LEVEL; docs/LOGGING.md |
+| `LOG_LEVEL_API` | `(LOG_LEVEL)` | level of the api channel only (debug / info / warn / error), over LOG_LEVEL; docs/LOGGING.md |
+| `LOG_LEVEL_MCP` | `(LOG_LEVEL)` | level of the mcp channel only (debug / info / warn / error), over LOG_LEVEL; docs/LOGGING.md |
+| `LOG_LEVEL_TOOL` | `(LOG_LEVEL)` | level of the tool channel only (debug / info / warn / error), over LOG_LEVEL; docs/LOGGING.md |
+| `LOG_LEVEL_MAIL` | `(LOG_LEVEL)` | level of the mail channel only (debug / info / warn / error), over LOG_LEVEL; docs/LOGGING.md |
+| `LOG_LEVEL_RULES` | `(LOG_LEVEL)` | level of the rules channel only (debug / info / warn / error), over LOG_LEVEL; docs/LOGGING.md |
+| `LOG_LEVEL_AUTH` | `(LOG_LEVEL)` | level of the auth channel only (debug / info / warn / error), over LOG_LEVEL; docs/LOGGING.md |
+| `LOG_LEVEL_DB` | `(LOG_LEVEL)` | level of the db channel only (debug / info / warn / error), over LOG_LEVEL; docs/LOGGING.md |
+| `LOG_LEVEL_WEBHOOKS` | `(LOG_LEVEL)` | level of the webhooks channel only (debug / info / warn / error), over LOG_LEVEL; docs/LOGGING.md |
+| `LOG_FORMAT` | `json` | json (one JSON object per line, the contract) or pretty (readable; honoured only when stdout is a terminal, else json) |
+| `MAILMANAGER_SLOW_OP_MS` | `5000` | a request or mailbox call that takes at least this many ms is logged at warn with slow: true (0 = off; 0-3600000) |
 | `SECRETS_DIR` | `/run/secrets` | folder searched for a secret named like its variable when the variable is unset |
 | `MAILMANAGER_DB_PATH` | `/data/mailmanager.db` | the single-file database of earlier releases: split into the four files below at the first start and kept as <name>.migrated-<date> (docs/UPGRADING.md); its directory is the data directory (:memory: in tests) |
 | `MAILMANAGER_CONFIG_DB_PATH` | `<data dir>/config.db` | accounts, rules, webhooks and the work state that commits with them (cursors, progress markers, the webhook outbox): the file to back up |

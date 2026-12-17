@@ -8,6 +8,9 @@
  * `audit` is THE audit record (one line per audit event, src/store/audit.ts; the table is a capped view of it) and
  * is written whatever LOG_LEVEL says.
  *
+ * docs/LOGGING.md: the schema (t, level, ch, msg, then the fields), LOG_LEVEL_<CHANNEL> per-channel levels,
+ * LOG_FORMAT=pretty (a terminal only), slow-operation lines (MAILMANAGER_SLOW_OP_MS) and grep recipes.
+ *
  * Never logged: the OAuth token, the Authorization header, API keys, IMAP passwords, tool arguments, subjects,
  * addresses, bodies, file names, mailbox folder names, upstream error text. A caller is named only by
  * callerLogId (its `sub`). Messages are fixed text plus ids,
@@ -31,13 +34,38 @@ export interface LogRecord {
 
 export type LogSink = (rec: LogRecord) => void;
 
+/** LOG_FORMAT=pretty: one readable line per record (a terminal only; the JSON form is the contract). */
+export function prettyLine(rec: LogRecord): string {
+  const { t, level, ch, msg, ...rest } = rec;
+  const kv = Object.entries(rest).map(([k, v]) => `${k}=${typeof v === 'string' ? (/[\s="]/.test(v) ? JSON.stringify(v) : v) : JSON.stringify(v)}`).join(' ');
+  return `${t.slice(11, 23)} ${level.toUpperCase().padEnd(5)} ${ch.padEnd(8)} ${msg}${kv ? `  ${kv}` : ''}`;
+}
+
+let format: 'json' | 'pretty' = 'json';
 const defaultSink: LogSink = rec => {
-  const line = JSON.stringify(rec);
+  const line = format === 'pretty' ? prettyLine(rec) : JSON.stringify(rec);
   if (ORDER[rec.level] >= ORDER.warn) process.stderr.write(`${line}\n`); else process.stdout.write(`${line}\n`);
 };
 
 let sink: LogSink = defaultSink;
 let minLevel: LogLevel = (['debug', 'info', 'warn', 'error'] as const).find(l => l === (process.env.LOG_LEVEL ?? '').trim().toLowerCase()) ?? 'info';
+let channelLevels: Partial<Record<LogChannel, LogLevel>> = {};
+let slowMs = 0;
+
+/** LOG_FORMAT: 'pretty' is honoured only when stdout is a terminal; answers the format in effect. */
+export function setLogFormat(f: 'json' | 'pretty', isTTY: boolean = process.stdout.isTTY === true): 'json' | 'pretty' {
+  format = f === 'pretty' && isTTY ? 'pretty' : 'json';
+  return format;
+}
+
+/** LOG_LEVEL_<CHANNEL>: a level per channel, over LOG_LEVEL (the `audit` channel is never dropped). */
+export function setChannelLevels(levels: Partial<Record<LogChannel, LogLevel>>): void {
+  channelLevels = { ...levels };
+}
+
+/** MAILMANAGER_SLOW_OP_MS: requests and mailbox calls at or above it are logged at warn with slow: true (0 = off). */
+export function setSlowOpMs(ms: number): void { slowMs = ms; }
+export function isSlow(ms: number): boolean { return slowMs > 0 && ms >= slowMs; }
 
 /** Replace the sink (tests capture lines with this); returns the previous one. */
 export function setLogSink(next: LogSink | null): LogSink {
@@ -73,7 +101,7 @@ export interface Logger {
 
 function emit(level: LogLevel, ch: LogChannel, msg: string, base: Record<string, unknown>, fields?: Record<string, unknown>): void {
   // The `audit` channel is the durable audit record (docs/SCOPE.md §10): LOG_LEVEL never drops it.
-  if (ORDER[level] < ORDER[minLevel] && ch !== 'audit') return;
+  if (ORDER[level] < ORDER[channelLevels[ch] ?? minLevel] && ch !== 'audit') return;
   const rec: LogRecord = { t: new Date().toISOString(), level, ch, msg, ...(contextFields?.() ?? {}), ...base, ...(fields ?? {}) };
   sink(rec);
   for (const tap of taps) { try { tap(rec); } catch { /* a diagnostics tap never breaks logging */ } }

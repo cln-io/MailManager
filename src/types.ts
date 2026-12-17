@@ -268,6 +268,11 @@ export const DEFAULT_AUDIT_MIN_KEEP_HOURS = 24;
 export interface Config {
   port: number;
   logLevel: 'debug' | 'info' | 'warn' | 'error';
+  /** LOG_LEVEL_<CHANNEL> overrides (docs/LOGGING.md). */
+  logChannelLevels?: Partial<Record<'app' | 'api' | 'mcp' | 'tool' | 'mail' | 'rules' | 'auth' | 'db' | 'webhooks', 'debug' | 'info' | 'warn' | 'error'>>;
+  logFormat?: 'json' | 'pretty';
+  /** MAILMANAGER_SLOW_OP_MS (0 = off). */
+  slowOpMs?: number;
   /** MAILMANAGER_DB_PATH: the single-file database of the first releases (split at boot) and the data directory's source. */
   dbPath: string;
   /**

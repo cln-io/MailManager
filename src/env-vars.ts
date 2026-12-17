@@ -24,6 +24,9 @@ export const ENV_VARS: readonly EnvVar[] = [
   // ---- core
   { name: 'PORT', default: '3000', meaning: 'HTTP port' },
   { name: 'LOG_LEVEL', default: 'info', meaning: 'debug / info / warn / error' },
+  ...(['app', 'api', 'mcp', 'tool', 'mail', 'rules', 'auth', 'db', 'webhooks'] as const).map(ch => ({ name: `LOG_LEVEL_${ch.toUpperCase()}`, default: '(LOG_LEVEL)', meaning: `level of the ${ch} channel only (debug / info / warn / error), over LOG_LEVEL; docs/LOGGING.md` })),
+  { name: 'LOG_FORMAT', default: 'json', meaning: 'json (one JSON object per line, the contract) or pretty (readable; honoured only when stdout is a terminal, else json)' },
+  { name: 'MAILMANAGER_SLOW_OP_MS', default: '5000', meaning: 'a request or mailbox call that takes at least this many ms is logged at warn with slow: true (0 = off; 0-3600000)' },
   { name: 'SECRETS_DIR', default: '/run/secrets', meaning: 'folder searched for a secret named like its variable when the variable is unset' },
   { name: 'MAILMANAGER_DB_PATH', default: '/data/mailmanager.db', meaning: 'the single-file database of earlier releases: split into the four files below at the first start and kept as <name>.migrated-<date> (docs/UPGRADING.md); its directory is the data directory (:memory: in tests)' },
   { name: 'MAILMANAGER_CONFIG_DB_PATH', default: '<data dir>/config.db', meaning: 'accounts, rules, webhooks and the work state that commits with them (cursors, progress markers, the webhook outbox): the file to back up' },
