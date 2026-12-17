@@ -179,7 +179,9 @@ Findings (fixed text, except the caller `sub`s in `db_cap_audit`; `account` is a
 
 ### `POST /api/v1/diagnose/accounts/:id/test`
 
-The staged connection test (credential → connect → TLS → login → list folders):
+The staged connection test (credential → connect → TLS → login → list folders; `stages` reports connect + TLS +
+login as ONE entry, named `login` on success and after the failing stage otherwise, so a good test lists
+`credential`, `login`, `list`):
 `{ account, ok, stage, code, folders, capabilities, ms, stages }`. `stage` is the stage that failed, `code` an error
 code. `capabilities` passes a fixed allow list of IMAP capability names (anything else the server sends is
 dropped). `stages` lists the steps run, in order, as `{ stage, ms, ok }`: `credential` (TLS mode + password lookup, no

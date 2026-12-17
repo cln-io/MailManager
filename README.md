@@ -17,7 +17,9 @@ docs/KNOWN-GAPS.md. Free software under the GNU AGPL, version 3 or later (see [L
 
 - **REST API** at `/api/v1` (JSON). Callers: OAuth access tokens from your identity provider (Authentik), or static
   API keys (`mm_…`) for server-to-server callers.
-- **Read-only out of the box.** Every write needs three switches; there is no delete and no send.
+- **Read-only out of the box.** Every write needs three switches; there is no delete and no send. A read opens the
+  folder with `EXAMINE` and fetches with `BODY.PEEK`, so reading never sets `\Seen` or any other flag; a folder is
+  opened for writing (`SELECT`) only inside a write call that passed all three switches.
 - **Mailbox passwords never go through the API.** They come from a secret, keyed by the account's user and host.
 - **Rules** (move / copy / flag on new mail) are stored per account, start in `dry_run`, and only run when the
   poller is switched on.

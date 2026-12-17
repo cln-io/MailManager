@@ -66,6 +66,15 @@ Changes made since the upgrade (accounts, rules, webhooks, cursors) are not in t
 again later with both the old file and the moved-aside files back in place is refused (`both_layouts`): keep one
 layout. With only the old file back it is split again.
 
+**Going back one release within the four-file layout.** Schema steps only go forward, and a build refuses to open a
+file whose schema is newer than its own (the API is not served and nothing on disk changes; `mailmanager doctor`
+reports it as `db_newer`). So a downgrade is a RESTORE, by design: copy the data files before an upgrade (stopped: the four `.db`
+files; running: the backup route below for `config.db`), and to go back stop the service, put that copy in place,
+remove the `-wal` / `-shm` files and start the earlier release. `history.db`, `audit.db` and `diag.db` may instead
+be moved aside (they are recreated empty; the audit trail of that period then lives only in the `audit` log
+channel). An updater that copies the data files before pulling a new image and restores them on rollback is the
+intended handling.
+
 **Backup and restore.** While running: `POST /api/v1/diagnose/storage/config/backup` writes a consistent copy
 `config.backup-<UTC>.db` next to the file (`VACUUM INTO`; at most five kept, then 409 — delete old ones). Offline
 (service stopped): copy `config.db` (no `-wal` remains after a clean stop). To restore: stop, put the copy in place

@@ -225,7 +225,9 @@ An account is an IMAP mailbox: `id` (slug, `^[a-z0-9][a-z0-9-]{1,39}$`), `name`,
    omitted (docs/API.md). `GET /api/v1/accounts/soc` shows `credential: found` or `missing`.
 
 3. **Test it** (credential, connect, TLS, log in, list folders; reports the stage that failed and each stage's
-   time; it also runs on a disabled account, so you can create it with `"enabled": false` and enable it after a
+   time. The reply's `stages` list has three entries on success — `credential`, `login`, `list` — because connect,
+   TLS and log in are one step of the IMAP client: it is named `login` when it succeeds and `connect`, `tls` or
+   `login` after the stage that failed; it also runs on a disabled account, so you can create it with `"enabled": false` and enable it after a
    good test; `mailmanager accounts test soc` prints the same and exits 0 even when the test fails):
 
    ```bash
