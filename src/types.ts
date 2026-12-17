@@ -985,6 +985,8 @@ export interface Deps {
   webhooks?: WebhookRuntime;
   /** Log history, error log, restart marker (src/diagnose/runtime.ts); absent = none (diagnose answers without them). */
   diag?: import('./diagnose/runtime.js').DiagRuntime;
+  /** The environment the config was read from (the bundle's variable names and secret list); default process.env. */
+  env?: NodeJS.ProcessEnv;
   /** Name lookup for GET /diagnose/network (tests); default the system resolver. */
   diagNet?: import('./diagnose/network.js').NetDeps;
 }

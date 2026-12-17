@@ -266,6 +266,17 @@ describe('every CLI command against the real app', () => {
     expect((await cli(['accounts', 'trace', 'soc'])).code).not.toBe(0);
   });
 
+  it('diagnose bundle and legend', async () => {
+    const file = path.join(dir, 'bundle.json');
+    const r = await cli(['diagnose', 'bundle', '-o', file]);
+    expect(r.code).toBe(0);
+    const b = JSON.parse(fs.readFileSync(file, 'utf8'));
+    expect(b.format).toBe('mailmanager-diagnostic-bundle/1');
+    expect((await cli(['diagnose', 'bundle'])).bytes.toString()).toContain('mailmanager-diagnostic-bundle/1');
+    expect((await cli(['diagnose', 'bundle', '--logs', 'x'])).code).not.toBe(0);
+    await both(['diagnose', 'legend'], /acct-[0-9a-f]{8}/);
+  });
+
   it('diagnose state', async () => {
     await both(['diagnose', 'state'], 'process:');
     const j = await cli(['diagnose', 'state', '--json']);

@@ -14,7 +14,7 @@ import crypto from 'node:crypto';
 import type { Db } from '../db.js';
 
 export const TOKEN_KEY_SETTING = 'diag_token_key';
-export const TOKEN_CLASSES = ['host', 'user', 'folder', 'key', 'caller', 'hook', 'pgp', 'text'] as const;
+export const TOKEN_CLASSES = ['host', 'acct', 'user', 'folder', 'key', 'caller', 'hook', 'pgp', 'text'] as const;
 export type TokenClass = typeof TOKEN_CLASSES[number];
 
 export interface InstallKey { key: Buffer; stable: boolean }

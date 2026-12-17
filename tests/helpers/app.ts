@@ -153,7 +153,8 @@ export async function startHarness(opts: HarnessOptions = {}): Promise<Harness> 
   const keys = await startJwks();
   const uiEnv = opts.ui ? { MAILMANAGER_UI_ENABLED: 'true', MAILMANAGER_UI_PROXY_SECRET: UI_PROXY_SECRET } : {};
   const dirEnv = opts.dataDir ? { MAILMANAGER_DB_PATH: join(opts.dataDir, 'mailmanager.db') } : {};
-  const config = readConfig(testEnv(keys, { ...uiEnv, ...dirEnv, ...(opts.env ?? {}) }));
+  const env = testEnv(keys, { ...uiEnv, ...dirEnv, ...(opts.env ?? {}) });
+  const config = readConfig(env);
   // the production layout: four separate files (in memory unless a data directory is given)
   const dbs = opts.dataDir ? openDatabases(config.dbPaths) : memoryDatabases();
   const db = dbs.config;
@@ -175,7 +176,7 @@ export async function startHarness(opts: HarnessOptions = {}): Promise<Harness> 
   const mail = createMailService({ config, accounts, audit, factory: opts.factory ?? fake.factory, observe: ev => diag.trace.record(ev) });
   const engine = config.rules.enabled ? createRuleEngine({ config, accounts, rules, mail }) : null;
   const webhooks = createWebhookRuntime({ config, db, accounts, mail }, opts.webhooks);
-  const deps: Deps = { config, db, dbs, accounts, rules, audit, mail, engine, webhooks, diag };
+  const deps: Deps = { config, db, dbs, accounts, rules, audit, mail, engine, webhooks, diag, env };
   let built: ReturnType<typeof createApp>;
   try {
     built = createApp(deps, { ...(opts.now ? { now: opts.now } : {}), ...(opts.mcp ? { mcp: opts.mcp } : {}) });

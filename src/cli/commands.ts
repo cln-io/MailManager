@@ -389,6 +389,40 @@ export const COMMANDS: Command[] = [
     },
   },
   {
+    name: 'diagnose bundle', args: [], summary: 'the paste-safe diagnostic bundle as one JSON file (unrestricted admin; audited)',
+    example: 'mailmanager diagnose bundle -o bundle.json',
+    options: {
+      output: { type: 'string', short: 'o', arg: 'file', desc: 'write the bundle to this file (else stdout)' },
+      network: { type: 'boolean', desc: 'run a fresh network check for it' },
+      logs: { type: 'string', arg: 'warn|all', desc: 'log lines: warn and above (default) or all' },
+      since: { type: 'string', arg: 'iso-time', desc: 'log lines at or after this time' },
+    },
+    async run(ctx, _pos, v) {
+      const logs = str(v, 'logs');
+      if (logs && logs !== 'warn' && logs !== 'all') throw usageError('--logs must be warn or all');
+      const r = await ctx.client.request('GET', '/diagnose/bundle', { binary: true, timeoutMs: 180_000, query: { network: v.network === true ? '1' : undefined, logs, since: str(v, 'since') } });
+      const bytes = r.bytes ?? new Uint8Array();
+      const file = str(v, 'output');
+      if (file) {
+        try { ctx.io.writeFile(file, bytes); } catch { throw new CliError(EXIT.usage, 'cannot write the -o file'); }
+        ctx.io.stderr.write(`wrote ${bytes.length} bytes (paste-safe: private values are tokens; the legend is mailmanager diagnose legend)\n`);
+      } else {
+        ctx.io.stdout.write(bytes);
+      }
+    },
+  },
+  {
+    name: 'diagnose legend', args: [], summary: 'token → value for this installation; keep it private, never paste it (unrestricted admin; audited)',
+    example: 'mailmanager diagnose legend',
+    async run(ctx) {
+      const r = await ctx.client.request('GET', '/diagnose/bundle/legend');
+      out(ctx, r.json, () => {
+        const list = field<Array<{ token: string; class: string; value: string }>>(r.json, 'entries', 'array');
+        ctx.printLines(table(['TOKEN', 'CLASS', 'VALUE'], list.map(e => [e.token, e.class, e.value]), { width: ctx.width, color: ctx.color, flex: 2 }));
+      });
+    },
+  },
+  {
     name: 'logs history', args: [], summary: 'log lines kept in diag.db across restarts: filter by request, run, account, time, text (admin)',
     example: 'mailmanager logs history --request-id req-0123456789abcdef',
     options: {

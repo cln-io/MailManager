@@ -50,6 +50,8 @@ create|update|delete`) ask `[y/N]` on a terminal; without a terminal they refuse
 | `logs [--level L] [--ch C] [--since T] [--request-id ID] [--run-id ID] [--limit N] [--follow]` | `mailmanager logs --level warn --follow` |
 | `diagnose state` | `mailmanager diagnose state` |
 | `diagnose network` | `mailmanager diagnose network` |
+| `diagnose bundle [-o file] [--network] [--logs warn\|all] [--since T]` | `mailmanager diagnose bundle -o bundle.json` |
+| `diagnose legend` | `mailmanager diagnose legend` |
 | `accounts trace <id> --minutes N \| --show [--after-id] \| --stop` | `mailmanager accounts trace soc --minutes 10` |
 | `logs history [--level] [--ch] [--account] [--request-id] [--run-id] [--since] [--until] [--grep TEXT] [--limit] [--before-id]` | `mailmanager logs history --request-id req-0123456789abcdef` |
 | `errors list [--state] [--ch] [--account] [--since] [--limit] [--before-id]` | `mailmanager errors list --state open` |

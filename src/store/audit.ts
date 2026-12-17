@@ -57,6 +57,8 @@ export const AUDIT_ACTIONS: Readonly<Record<string, { changes: boolean }>> = Obj
   'errors.state': { changes: true },
   'trace.start': { changes: true },
   'trace.stop': { changes: true },
+  'diagnose.bundle': { changes: false },
+  'diagnose.legend': { changes: false },
   'errors.purge': { changes: true },
   'errors.export': { changes: false },
 });

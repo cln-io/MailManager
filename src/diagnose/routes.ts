@@ -25,6 +25,7 @@ import { installLogRing } from './ring.js';
 import { registerHistoryRoutes } from './history-routes.js';
 import { buildState, scopeState } from './state.js';
 import { networkTargets, runNetworkCheck, type NetworkReport } from './network.js';
+import { buildServerBundle, buildServerLegend } from './bundle-server.js';
 
 import { backupDb, checkpointDb, parseDbName, storageReport, vacuumDb } from '../storage/ops.js';
 import { callerLogId, log } from '../log.js';
@@ -97,6 +98,42 @@ export function registerDiagnoseRoutes(router: Router, deps: Deps): void {
       netBusy = false;
     }
   }));
+
+  // ---- the paste-safe bundle and its legend (src/diagnose/bundle.ts): unrestricted admin, audited as exports
+  router.get('/diagnose/bundle', requireRole('admin'), requireUnrestricted, asyncRoute(async (req: Request, res: Response) => {
+    const p = principalOf(res);
+    const logsQ = req.query.logs === undefined ? 'warn' : String(req.query.logs);
+    if (logsQ !== 'warn' && logsQ !== 'all') throw new MailError('invalid_argument', 'logs must be warn or all.');
+    const since = req.query.since === undefined ? undefined : String(req.query.since);
+    if (since !== undefined && !Number.isFinite(Date.parse(since))) throw new MailError('invalid_argument', 'since must be an ISO time.');
+    const fresh = req.query.network === '1' || req.query.network === 'true';
+    const a = deps.audit.begin({ principal: p, via: 'rest', action: 'diagnose.bundle', accountId: null, args: { logs: logsQ, network: fresh } });
+    try {
+      let network = lastNetwork.get(deps) ?? null;
+      if (fresh && !netBusy && Date.now() - netLast >= NETWORK_MIN_GAP_MS) {
+        netBusy = true; netLast = Date.now();
+        try { network = await runNetworkCheck(networkTargets(deps), { net: deps.diagNet }); lastNetwork.set(deps, network); } finally { netBusy = false; }
+      }
+      const bundle = buildServerBundle(deps, { logs: logsQ, since: since ? new Date(since).toISOString() : undefined, logLimit: logsQ === 'all' ? 2000 : 500, network });
+      a.done('ok');
+      log.app.info('diagnostic bundle exported', { caller: callerLogId(p), logs: logsQ, network: fresh });
+      res.setHeader('Content-Disposition', `attachment; filename="mailmanager-bundle-${new Date().toISOString().replace(/[:.]/g, '-')}.json"`);
+      res.json(bundle);
+    } catch (e) {
+      a.done('error', e instanceof MailError ? e.code : 'internal');
+      throw e;
+    }
+  }));
+
+  router.get('/diagnose/bundle/legend', requireRole('admin'), requireUnrestricted, (_req: Request, res: Response) => {
+    const p = principalOf(res);
+    const a = deps.audit.begin({ principal: p, via: 'rest', action: 'diagnose.legend', accountId: null, args: {} });
+    const legend = buildServerLegend(deps);
+    a.done('ok');
+    log.app.info('bundle legend read', { caller: callerLogId(p), entries: legend.entries.length });
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(legend);
+  });
 
   router.get('/diagnose/storage', requireRole('admin'), requireUnrestricted, (req: Request, res: Response) => {
     try {
