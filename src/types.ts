@@ -32,6 +32,7 @@ export const ERROR_STATUS = {
   internal: 500,
   mailbox_auth_failed: 502,
   mailbox_refused: 502,
+  partial_write: 502,
   no_credential: 503,
   no_pgp_key: 503,
   mailbox_unavailable: 503,
@@ -41,7 +42,7 @@ export const ERROR_STATUS = {
 
 export type ErrorCode = keyof typeof ERROR_STATUS;
 
-const RETRYABLE: ReadonlySet<ErrorCode> = new Set<ErrorCode>(['rate_limited', 'mailbox_unavailable', 'timeout']);
+const RETRYABLE: ReadonlySet<ErrorCode> = new Set<ErrorCode>(['rate_limited', 'mailbox_unavailable', 'timeout', 'partial_write']);
 
 /**
  * The one error type that crosses module borders. `message` is FIXED text written by this project (never a
@@ -532,6 +533,27 @@ export interface WriteResult {
   new_id: string | null;
 }
 
+/** POST /accounts/:id/messages/:mid/subject-prefix (docs/SCOPE.md §4 "Subject prefix"). */
+export interface SubjectPrefixResult {
+  ok: true;
+  /** false: the Subject already started with the prefix; nothing was written. */
+  changed: boolean;
+  /** true: nothing was written; `size` and `sha256` say what the changed message would be. */
+  dry_run: boolean;
+  /** The message's id after the call: the changed copy's, the unchanged message's own, null on a dry run that would change it. */
+  new_id: string | null;
+  folder: string;
+  uidvalidity: number;
+  /** The UID that goes with `new_id` (null with it). */
+  uid: number | null;
+  /** Size in bytes of the message `new_id` names (on a dry run: of the message the change would store). */
+  size: number;
+  /** SHA-256 (hex) of those bytes. */
+  sha256: string;
+  /** true: an identical changed copy was already in the folder (an earlier call stopped half way); none was stored again. */
+  recovered: boolean;
+}
+
 export interface BinaryResult {
   bytes: Buffer;
   content_type: string;
@@ -591,6 +613,14 @@ export interface MailBackend {
   move(ref: MessageRef, destination: string): Promise<MessageRef | null>;
   copy(ref: MessageRef, destination: string): Promise<MessageRef | null>;
   setFlags(ref: MessageRef, add: string[], remove: string[]): Promise<void>;
+  /**
+   * Replaces the message at `ref` by `content` in the SAME folder: stores `content` with the original's flags and
+   * arrival time, confirms the stored copy, then removes the original — only that one message (UID EXPUNGE).
+   * Throws mailbox_refused BEFORE storing anything when the server cannot remove one message by UID (no UIDPLUS),
+   * and partial_write when the copy was stored but the original is still there. A copy an earlier call left
+   * behind (byte-identical to `content`) is reused instead of stored again (`recovered`).
+   */
+  replace(ref: MessageRef, content: Buffer): Promise<{ ref: MessageRef; size: number; recovered: boolean }>;
   createFolder(path: string): Promise<void>;
   /** false: the connection is gone and must not be reused. */
   usable(): boolean;
@@ -635,6 +665,8 @@ export interface MailService {
   move(p: Principal, accountId: string, messageId: string, destination: string, expectMessageId?: string, o?: CallOptions): Promise<WriteResult>;
   copy(p: Principal, accountId: string, messageId: string, destination: string, expectMessageId?: string, o?: CallOptions): Promise<WriteResult>;
   setFlags(p: Principal, accountId: string, messageId: string, add: string[], remove: string[], expectMessageId?: string, o?: CallOptions): Promise<WriteResult>;
+  /** Puts `prefix` in front of the message's Subject by replacing the message in its folder (role write; audited). */
+  prefixSubject(p: Principal, accountId: string, messageId: string, prefix: string, opts?: { expectMessageId?: string; dryRun?: boolean; expectSha256?: string }, o?: CallOptions): Promise<SubjectPrefixResult>;
   /** Rule engine reads (role read is enough; no audit). */
   folderStatus(p: Principal, accountId: string, folder: string, o?: CallOptions): Promise<{ uidvalidity: number; uidnext: number; messages: number }>;
   listSince(p: Principal, accountId: string, folder: string, afterUid: number, limit: number, headers: string[], o?: CallOptions): Promise<Array<MessageSummary & { headers: Record<string, string[]> }>>;

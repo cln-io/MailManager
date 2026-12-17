@@ -59,7 +59,7 @@ routes, env vars, defaults) is docs/SCOPE.md.
   A caller is named in a log line only through `callerLogId(principal)` (`sub` / `key:<name>`), never by name /
   email; an unverified token's claims are never logged.
 - Safe defaults stay off: writes, account `allow_writes`, rules engine, rule `mode` `dry_run`, MCP, MCP groups
-  `move` / `downloads` / `decrypt`, PGP decryption (`MAILMANAGER_PGP_ENABLED`), webhooks (`MAILMANAGER_WEBHOOKS_ENABLED`, empty allow list). A write needs both switches AND role `write`. No delete, no send (SCOPE §12).
+  `move` / `downloads` / `decrypt`, PGP decryption (`MAILMANAGER_PGP_ENABLED`), webhooks (`MAILMANAGER_WEBHOOKS_ENABLED`, empty allow list). A write needs both switches AND role `write`. No delete, no send (SCOPE §12); the subject prefix (SCOPE §4) is the one write that expunges, and only the original of the copy it stored — by UID, never a plain EXPUNGE.
 - PGP: off by default; private keys only from `MAILMANAGER_PGP_KEYS` (keyed by account id, a key never tried for
   another account), never in the API / DB / UI / a log; never commit a private key, not even a test one (tests
   generate keys at run time; the source scan fails on an armored private key block). Never log key material,

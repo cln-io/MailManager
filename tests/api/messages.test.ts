@@ -164,6 +164,44 @@ describe('writes', () => {
     expect((await authed('post', `/api/v1/accounts/soc/messages/${id}/move`, key).send({ destination: 'Archive' })).body.error).toBe('message_not_found');
   });
 
+  it('subject-prefix: role write, validated body, dry run, the change, the no-op, partial_write; never logs the prefix', async () => {
+    h = await startHarness({ env: { MAILMANAGER_WRITES_ENABLED: 'true' } });
+    const id = seed();
+    const key = h.apiKey('write');
+    const url = `/api/v1/accounts/soc/messages/${id}/subject-prefix`;
+    clearLogs();
+    expect((await authed('post', url, h.apiKey('read')).send({ prefix: '[CANARY-PFX]' })).status).toBe(403);
+    for (const bad of [{}, { prefix: '' }, { prefix: 'x'.repeat(41) }, { prefix: '[X]', extra: 1 }, { prefix: 'a\r\nBcc: x@example.test' }, { prefix: '[X]', expect_sha256: 'nope' }, { prefix: '[X]', dry_run: 'yes' }]) {
+      const r = await authed('post', url, key).send(bad);
+      expect([r.status, r.body.error]).toEqual([400, 'invalid_argument']);
+    }
+    const changed = await authed('post', url, key).send({ prefix: '[CANARY-PFX]', expect_message_id: '<other@example.test>' });
+    expect([changed.status, changed.body.error]).toEqual([409, 'message_changed']);
+    const plan = await authed('post', url, key).send({ prefix: '[CANARY-PFX]', dry_run: true });
+    expect(plan.status).toBe(200);
+    expect(plan.body).toEqual({ ok: true, changed: true, dry_run: true, new_id: null, folder: 'INBOX', uidvalidity: expect.any(Number), uid: null, size: expect.any(Number), sha256: expect.stringMatching(/^[0-9a-f]{64}$/), recovered: false });
+    expect(h.fake.messages('soc', 'INBOX').map(m => m.subject)).toEqual(['Invoice overdue']);
+    const wrong = await authed('post', url, key).send({ prefix: '[CANARY-PFX]', expect_sha256: 'a'.repeat(64) });
+    expect([wrong.status, wrong.body.error]).toEqual([409, 'conflict']);
+
+    h.fake.failNextReplaceRemoval('soc');
+    const half = await authed('post', url, key).send({ prefix: '[CANARY-PFX]', expect_sha256: plan.body.sha256 });
+    expect(half.status).toBe(502);
+    expect(half.body).toMatchObject({ error: 'partial_write', retryable: true });
+    expect(h.fake.messages('soc', 'INBOX')).toHaveLength(2);
+
+    const done = await authed('post', url, key).send({ prefix: '[CANARY-PFX]', expect_sha256: plan.body.sha256, expect_message_id: '<m1@example.test>' });
+    expect(done.status).toBe(200);
+    expect(done.body).toMatchObject({ ok: true, changed: true, dry_run: false, new_id: expect.stringMatching(/^m_/), uid: expect.any(Number), size: plan.body.size, sha256: plan.body.sha256, recovered: true });
+    expect(h.fake.messages('soc', 'INBOX').map(m => m.subject)).toEqual(['[CANARY-PFX] Invoice overdue']);
+    expect((await authed('post', url, key).send({ prefix: '[CANARY-PFX]' })).body.error).toBe('message_not_found');
+    const again = await authed('post', `/api/v1/accounts/soc/messages/${done.body.new_id}/subject-prefix`, key).send({ prefix: '[CANARY-PFX]' });
+    expect(again.body).toMatchObject({ ok: true, changed: false, new_id: done.body.new_id, uid: done.body.uid });
+    const rows = h.deps.audit.list({ limit: 20 }).filter(e => e.action === 'message.subject_prefix').map(e => e.outcome).sort();
+    expect(rows).toEqual(['error', 'ok', 'refused', 'refused']);     // message_changed + conflict; the role refusal is the route's
+    expect(allLogText()).not.toContain('CANARY-PFX');
+  });
+
   it('logs no subject, address, folder name or password', async () => {
     h = await startHarness({ env: { MAILMANAGER_WRITES_ENABLED: 'true' } });
     h.fake.addFolder('soc', 'Very-Private-Folder');

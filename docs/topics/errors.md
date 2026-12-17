@@ -23,6 +23,7 @@ A failed call answers `{ "error": "<code>", "message": "<sentence>", "retryable"
 | `too_large` | over a size limit (message, attachment, reply budget) | ask for less, or use the REST API |
 | `rate_limited` | too many calls | wait, then retry |
 | `mailbox_auth_failed`, `mailbox_refused` | the mail server refused this service | an operator must look |
+| `partial_write` | a subject prefix (REST only) stored its changed copy but did not remove the original | the caller repeats the same call |
 | `no_credential`, `not_configured` | the service lacks a setting | an operator must fix it |
 | `mailbox_unavailable`, `timeout` | the mail server did not answer in time | retry shortly (`retryable: true`) |
 | `internal` | a bug in this service | not retryable; tell the operator |

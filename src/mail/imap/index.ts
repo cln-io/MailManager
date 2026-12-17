@@ -29,6 +29,8 @@ const RESPONSE_FRAMING_BYTES = 64 * 1024;
 export const MAX_FOLDERS = 1000;
 /** UIDs fetched per FETCH command when listing. */
 const FETCH_CHUNK = 200;
+/** Messages compared byte for byte when looking for a copy an earlier replace left behind. */
+const REPLACE_COPY_CANDIDATES = 5;
 /** How long close() waits for LOGOUT before dropping the socket. */
 const LOGOUT_WAIT_MS = 2_000;
 
@@ -370,6 +372,63 @@ export class ImapBackend implements MailBackend {
     }
     if (remove.length > 0 && !(await this.call(() => this.client.messageFlagsRemove(String(ref.uid), remove, { uid: true })))) {
       throw new MailError('mailbox_refused', 'The mailbox server refused to remove the flags.');
+    }
+  }
+
+  /**
+   * The UID of a message in the open folder whose bytes equal `content` (never `notUid`), or null. Candidates are
+   * the messages of exactly that size (and, when the content has one, that Message-ID); the newest few are fetched
+   * (BODY.PEEK) and compared byte for byte, so a hit is proof, not a guess.
+   */
+  private async findIdenticalCopy(content: Buffer, messageId: string | null, notUid: number): Promise<number | null> {
+    const search: SearchObject = { larger: content.length - 1, smaller: content.length + 1 };
+    if (messageId !== null) search.header = { 'message-id': messageId };
+    const uids = (await this.searchUids(search)).filter(u => u !== notUid).sort((a, b) => b - a).slice(0, REPLACE_COPY_CANDIDATES);
+    for (const uid of uids) {
+      const m = await this.call(() => this.client.fetchOne(String(uid), { uid: true, source: { start: 0, maxLength: content.length + 1 } }, { uid: true }));
+      if (m && m.uid === uid && m.source && m.source.equals(content)) return uid;
+    }
+    return null;
+  }
+
+  async replace(ref: MessageRef, content: Buffer): Promise<{ ref: MessageRef; size: number; recovered: boolean }> {
+    await this.checkRef(ref, false);
+    // Removing the original is \Deleted + EXPUNGE. Only UID EXPUNGE (UIDPLUS) limits that to OUR message; a plain
+    // EXPUNGE would also remove every other message somebody marked \Deleted. Refused before anything is stored.
+    if (!this.client.capabilities.has('UIDPLUS')) {
+      throw new MailError('mailbox_refused', 'The mailbox server does not support UIDPLUS; the original could not be removed without expunging other messages. Nothing was changed.');
+    }
+    const original = await this.fetchOne(ref, { uid: true, flags: true, internalDate: true, envelope: true });
+    const messageId = normalizeMessageId(original.envelope?.messageId);
+    let copyUid = await this.findIdenticalCopy(content, messageId, ref.uid);
+    const recovered = copyUid !== null;
+    let stored = recovered;
+    try {
+      if (copyUid === null) {
+        // \Recent is the server's own; every other flag and the arrival time go with the copy.
+        const flags = flagsOf(original).filter(f => f.toLowerCase() !== '\\recent');
+        const date = original.internalDate instanceof Date || typeof original.internalDate === 'string' ? new Date(original.internalDate) : undefined;
+        const res = await this.call(() => this.client.append(ref.folder, content, flags, date && !Number.isNaN(date.getTime()) ? date : undefined));
+        if (!res) throw new MailError('mailbox_refused', 'The mailbox server refused to store the changed copy. The original is untouched.');
+        stored = true;
+        // A UID is the server's own answer (APPENDUID) only when it comes with a UIDVALIDITY; anything else is
+        // imapflow's guess from a sequence number, so the copy is looked up by its bytes instead.
+        const validity = toNum(res.uidValidity);
+        if (validity !== null && validity !== ref.uidvalidity) throw new MailError('stale_message_id', 'The folder was renumbered (UIDVALIDITY changed) while the message was replaced.');
+        copyUid = validity !== null && typeof res.uid === 'number' ? res.uid : await this.findIdenticalCopy(content, messageId, ref.uid);
+        if (copyUid === null) throw new MailError('mailbox_refused', 'The stored copy could not be found again.');
+      }
+      // Confirm the copy before the original goes: it must exist under that UID.
+      const copy = await this.call(() => this.client.fetchOne(String(copyUid), { uid: true, size: true }, { uid: true }));
+      if (!copy || copy.uid !== copyUid || copyUid === ref.uid) throw new MailError('mailbox_refused', 'The stored copy could not be confirmed.');
+      if (!(await this.call(() => this.client.messageDelete(String(ref.uid), { uid: true })))) {
+        throw new MailError('mailbox_refused', 'The mailbox server refused to remove the original.');
+      }
+      return { ref: { folder: ref.folder, uidvalidity: ref.uidvalidity, uid: copyUid }, size: typeof copy.size === 'number' ? copy.size : content.length, recovered };
+    } catch (e) {
+      if (!stored) throw e;
+      // From here on the changed copy is (or may be) in the folder next to the original: say exactly that.
+      throw new MailError('partial_write', 'The changed copy was stored but the original was not removed: both may be in the folder. Repeating the call finishes the change without storing another copy.', { cause: e });
     }
   }
 

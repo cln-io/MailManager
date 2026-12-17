@@ -3,13 +3,18 @@
  * flags incl. keywords, every refusal (expected Message-ID differs, stale id after the folder was recreated, the
  * message deleted by another client, missing destination, writes off) — each followed by a read of the server
  * state through a raw connection. The poorer profile (no MOVE, no UIDPLUS) refuses a move and leaves no copy.
+ * Subject prefix: the stored bytes differ from the original in the Subject field only, flags and arrival time are
+ * kept, another client's \Deleted message survives the removal of the original, a half-done change is finished
+ * without a second copy, and the poorer profile refuses it with nothing stored.
  */
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from '@jest/globals';
 import { describeIt, env } from './env.js';
 import { build } from './helpers/mail.js';
-import { append, expungeUid, flagsOf, folderMessages, resetUser, uidValidity, withRaw } from './helpers/raw.js';
+import { createHash } from 'node:crypto';
+import { append, expungeUid, flagsOf, folderMessages, rawSource, resetUser, uidValidity, withRaw } from './helpers/raw.js';
 import { ADMIN, alice, carol, startIt, type ItStack } from './helpers/stack.js';
 import { decodeMessageId, encodeMessageId } from '../../src/mail/message-id.js';
+import { prefixSubject } from '../../src/mail/subject.js';
 
 let s: ItStack;
 
@@ -69,6 +74,76 @@ describeIt('writes on a real server', () => {
     expect(after.Src.map(x => [x.uid, x.messageId])).toEqual([[m.uid, m.messageId]]);
     expect(after.Dest.map(x => [x.uid, x.messageId])).toEqual([[ref.uid, m.messageId]]);
     expect(after.Src[0].flags).not.toContain('\\Deleted');
+  });
+
+  it('subject prefix: the folder holds ONE message, changed in the Subject field only; flags, keywords and arrival time kept', async () => {
+    const b = build({ subject: 'Ihre Rechnung für März — bitte prüfen', attachments: [{ filename: 'a.bin', content: Buffer.from([0, 1, 2, 250, 251, 252]) }] });
+    const arrived = new Date('2024-03-05T06:07:08.000Z');
+    const put = await withRaw(alice(), c => append(c, 'Src', b.raw, { flags: ['\\Seen', '\\Answered', '$Phishing', 'Reviewed'], date: arrived }));
+    const other = await seed('Src');
+    // Another mail client marked a DIFFERENT message \Deleted: it must survive our removal of the original.
+    await withRaw(alice(), async c => { await c.mailboxOpen('Src'); await c.messageFlagsAdd(String(other.uid), ['\\Deleted'], { uid: true }); });
+    const stored = await withRaw(alice(), c => rawSource(c, 'Src', put.uid));
+    const id = encodeMessageId({ folder: 'Src', uidvalidity: put.uidvalidity, uid: put.uid });
+
+    const plan = await s.deps.mail.prefixSubject(ADMIN, 'acct', id, '[PHISHING]', { dryRun: true });
+    expect((await snapshot(['Src'])).Src.map(x => x.uid)).toEqual([put.uid, other.uid]);
+    const res = await s.deps.mail.prefixSubject(ADMIN, 'acct', id, '[PHISHING]', { expectMessageId: b.messageId, expectSha256: plan.sha256 });
+    expect(res).toMatchObject({ ok: true, changed: true, dry_run: false, folder: 'Src', uidvalidity: put.uidvalidity, recovered: false });
+    expect(res.uid).toBeGreaterThan(other.uid);
+    expect(decodeMessageId(res.new_id!)).toEqual({ folder: 'Src', uidvalidity: put.uidvalidity, uid: res.uid });
+
+    const after = (await snapshot(['Src'])).Src;
+    expect(after.map(x => [x.uid, x.messageId])).toEqual([[other.uid, other.messageId], [res.uid, b.messageId]]);
+    expect(after[0].flags).toEqual(['\\Deleted']);
+    expect(after[1].flags).toEqual(['$Phishing', 'Reviewed', '\\Answered', '\\Seen'].sort());
+    expect(after[1].size).toBe(res.size);
+    const now = await withRaw(alice(), c => rawSource(c, 'Src', res.uid!));
+    expect(now.equals(prefixSubject(stored, '[PHISHING]').raw)).toBe(true);
+    expect(now.length).toBe(res.size);
+    expect(createHash('sha256').update(now).digest('hex')).toBe(res.sha256);
+    expect(res.sha256).toBe(plan.sha256);
+    const date = await withRaw(alice(), async c => {
+      await c.mailboxOpen('Src', { readOnly: true });
+      const m = await c.fetchOne(String(res.uid), { uid: true, internalDate: true }, { uid: true });
+      return m && m.internalDate ? new Date(m.internalDate).toISOString() : null;
+    });
+    expect(date).toBe(arrived.toISOString());
+
+    const read = await s.deps.mail.getMessage(ADMIN, 'acct', res.new_id!, {});
+    expect(read).toMatchObject({ subject: '[PHISHING] Ihre Rechnung für März — bitte prüfen', message_id: b.messageId, seen: true });
+    await expect(s.deps.mail.getMessage(ADMIN, 'acct', id, {})).rejects.toMatchObject({ code: 'message_not_found' });
+    // Again, on the new id: nothing happens.
+    const again = await s.deps.mail.prefixSubject(ADMIN, 'acct', res.new_id!, '[PHISHING]');
+    expect(again).toMatchObject({ changed: false, new_id: res.new_id, uid: res.uid, size: res.size, sha256: res.sha256 });
+    expect((await snapshot(['Src'])).Src.map(x => x.uid)).toEqual([other.uid, res.uid]);
+  });
+
+  it('subject prefix: an unread message stays unread (the read is BODY.PEEK and the copy takes the flags as they were)', async () => {
+    const m = await seed('Src');
+    const res = await s.deps.mail.prefixSubject(ADMIN, 'acct', m.id, '[SPAM]');
+    expect((await snapshot(['Src'])).Src.map(x => [x.uid, x.flags])).toEqual([[res.uid, []]]);
+  });
+
+  it('subject prefix: a changed copy left behind by a half-done call is reused — one message afterwards, not two', async () => {
+    const m = await seed('Src');
+    const stored = await withRaw(alice(), c => rawSource(c, 'Src', m.uid));
+    // What a call that stopped between its two steps leaves: the original AND the changed copy.
+    const left = await withRaw(alice(), c => append(c, 'Src', prefixSubject(stored, '[PHISHING]').raw));
+    const res = await s.deps.mail.prefixSubject(ADMIN, 'acct', m.id, '[PHISHING]');
+    expect(res).toMatchObject({ changed: true, recovered: true, uid: left.uid });
+    expect((await snapshot(['Src'])).Src.map(x => x.uid)).toEqual([left.uid]);
+  });
+
+  it('subject prefix refusals leave the folder as it was: expected Message-ID differs, message gone, bad prefix, other expected bytes', async () => {
+    const m = await seed('Src');
+    await expect(s.deps.mail.prefixSubject(ADMIN, 'acct', m.id, '[X]', { expectMessageId: '<other@it.example.test>' })).rejects.toMatchObject({ code: 'message_changed' });
+    await expect(s.deps.mail.prefixSubject(ADMIN, 'acct', m.id, 'a\r\nb')).rejects.toMatchObject({ code: 'invalid_argument' });
+    await expect(s.deps.mail.prefixSubject(ADMIN, 'acct', m.id, '[X]', { expectSha256: 'a'.repeat(64) })).rejects.toMatchObject({ code: 'conflict' });
+    expect((await snapshot(['Src'])).Src.map(x => [x.uid, x.messageId, x.flags])).toEqual([[m.uid, m.messageId, []]]);
+    await withRaw(alice(), c => expungeUid(c, 'Src', m.uid));
+    await expect(s.deps.mail.prefixSubject(ADMIN, 'acct', m.id, '[X]')).rejects.toMatchObject({ code: 'message_not_found' });
+    expect((await snapshot(['Src'])).Src).toEqual([]);
   });
 
   it('flags: add and remove system flags and keywords', async () => {
@@ -180,7 +255,7 @@ describeIt('writes switched off: refused, server unchanged', () => {
     await withRaw(alice(), async c => { await c.mailboxCreate('Src'); await c.mailboxCreate('Dest'); });
   });
 
-  it('MAILMANAGER_WRITES_ENABLED=false → writes_disabled for move, copy, flags, create folder', async () => {
+  it('MAILMANAGER_WRITES_ENABLED=false → writes_disabled for move, copy, flags, create folder, subject prefix', async () => {
     off = await startIt([{ id: 'acct', user: alice() }], { MAILMANAGER_WRITES_ENABLED: 'false' });
     const m = await seed('Src');
     const before = await snapshot(['Src', 'Dest']);
@@ -188,6 +263,8 @@ describeIt('writes switched off: refused, server unchanged', () => {
     await expect(off.deps.mail.copy(ADMIN, 'acct', m.id, 'Dest')).rejects.toMatchObject({ code: 'writes_disabled' });
     await expect(off.deps.mail.setFlags(ADMIN, 'acct', m.id, ['\\Flagged'], [])).rejects.toMatchObject({ code: 'writes_disabled' });
     await expect(off.deps.mail.createFolder(ADMIN, 'acct', 'Made.By.Test')).rejects.toMatchObject({ code: 'writes_disabled' });
+    await expect(off.deps.mail.prefixSubject(ADMIN, 'acct', m.id, '[PHISHING]')).rejects.toMatchObject({ code: 'writes_disabled' });
+    await expect(off.deps.mail.prefixSubject(ADMIN, 'acct', m.id, '[PHISHING]', { dryRun: true })).rejects.toMatchObject({ code: 'writes_disabled' });
     expect(await snapshot(['Src', 'Dest'])).toEqual(before);
     expect(await withRaw(alice(), async c => (await c.list()).map(l => l.path))).not.toContain('Made.By.Test');
     expect(off.opened()).toBe(0);
@@ -230,6 +307,17 @@ describeIt('the poorer server profile (no MOVE, no UIDPLUS)', () => {
     const after = await snapshot(['Src', 'Dest'], port(), carol()!);
     expect(after.Src.map(x => [x.uid, x.messageId, x.flags])).toEqual([[m.uid, m.messageId, []]]);
     expect(after.Dest).toEqual([]);
+  });
+
+  it('a subject prefix is refused cleanly (mailbox_refused): no copy stored, no \\Deleted mark — also on a dry run', async () => {
+    if (!poor) return;
+    const m = await seed('Src', port(), carol()!);
+    const before = await snapshot(['Src'], port(), carol()!);
+    await expect(poor.deps.mail.prefixSubject(ADMIN, 'poor', m.id, '[PHISHING]')).rejects.toMatchObject({ code: 'mailbox_refused' });
+    await expect(poor.deps.mail.prefixSubject(ADMIN, 'poor', m.id, '[PHISHING]', { dryRun: true })).rejects.toMatchObject({ code: 'mailbox_refused' });
+    const after = await snapshot(['Src'], port(), carol()!);
+    expect(after).toEqual(before);
+    expect(after.Src.filter(x => x.messageId === m.messageId).map(x => [x.uid, x.flags])).toEqual([[m.uid, []]]);
   });
 
   it('a copy still works there; a new id, when the server still sends COPYUID, names the copy', async () => {

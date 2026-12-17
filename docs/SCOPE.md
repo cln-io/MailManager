@@ -29,7 +29,9 @@ Where this file and `src/types.ts` disagree, `src/types.ts` wins; fix this file 
 | `MAILMANAGER_WEBHOOK_ALLOWED_HOSTS` | empty | no webhook is ever delivered (a URL on another host can be stored, state `blocked_host`) (§18) |
 
 A write therefore needs: the global switch AND the account's `allow_writes` AND a caller with role `write`
-(for MCP additionally the `move` group and `confirm: true`). There is no delete and no send in v1.
+(for MCP additionally the `move` group and `confirm: true`). There is no delete and no send in v1. One write
+removes a message: the subject prefix (§4), which removes only the original of the changed copy it has just stored
+and confirmed in the same folder.
 
 ## 2. Callers and roles
 
@@ -45,7 +47,7 @@ One identity type, `Principal` (`src/types.ts`), from one of:
   "accounts": ["soc"] }]` (`accounts` optional = all). Key >= 32 chars, compared by SHA-256 in constant time.
   A bearer value starting with `mm_` is only ever checked as an API key; anything else only as a JWT.
 
-Roles: `read` (list, search, read, download), `write` (+ move, copy, flags, create folder),
+Roles: `read` (list, search, read, download), `write` (+ move, copy, flags, subject prefix, create folder),
 `admin` (+ accounts and rules CRUD, audit log). MCP accepts OAuth tokens only (never API keys).
 
 **Account allow list** (`Principal.accounts`, from an API key's `accounts`; null = all). Every account-scoped
@@ -94,6 +96,36 @@ host (+ port), so editing the destination makes the lookup miss and nothing is s
   untrusted and says so in the server instructions.
 - HTML is returned only on request (`include=html`) and as text; nothing renders it.
 
+**Subject prefix** (`POST …/messages/:mid/subject-prefix`, role `write`, audited `message.subject_prefix`; REST and
+CLI only, no MCP tool). IMAP cannot change a stored message, so the message is REPLACED in its folder:
+
+1. The original is read (`BODY.PEEK`, never sets `\Seen`) and only its first `Subject` field is changed
+   (`prefixSubject`, `src/mail/subject.ts`): `<prefix> ` goes in front of the value as it is written — folds and RFC
+   2047 encoded words stay as they are; a prefix outside ASCII is one encoded word of its own; a message without a
+   `Subject` gets one as its last header. Every other byte, headers and body, is unchanged.
+2. A message whose decoded subject already starts with the prefix is left alone: `changed: false`, no write, no
+   audit row. Case matters, and only the start counts (`Re: [X] …` is prefixed again).
+3. The changed copy is stored in the SAME folder (`APPEND`) with the original's flags and arrival time
+   (INTERNALDATE). Its UID is taken from the server's `APPENDUID`; when the server sends none, the copy is found by
+   comparing bytes. It is then read back by UID.
+4. Only after that the original is removed: `\Deleted` on that one UID and `UID EXPUNGE` of that one UID.
+   **A server without UIDPLUS is refused** (502 `mailbox_refused`, before anything is stored, on a dry run too): a
+   plain `EXPUNGE` would also remove every other message somebody marked `\Deleted`.
+5. A failure after the copy was stored answers 502 `partial_write` (retryable): the copy and the original may both
+   be in the folder; it is never reported as done. Repeating the same call finishes it: a message of the folder
+   whose bytes equal the changed copy is reused (`recovered: true`) instead of stored a second time.
+
+Bounds: prefix 1–40 printable characters, no line break or other control / invisible character, no space at either
+end, not an encoded word (`=?`), at most 44 UTF-8 bytes when it has a character outside ASCII. The changed message
+must still fit `MAILMANAGER_MAX_MESSAGE_BYTES` (`too_large`). `dry_run: true` writes nothing and answers the
+`size` and `sha256` the changed message would have; `expect_sha256` refuses (409 `conflict`) a change that would
+give other bytes. The reply carries the new id, `uidvalidity`, `uid`, `size` (the server's size of the copy) and
+`sha256`. What a caller must know: the message gets a NEW UID (the old id answers `message_not_found`) and a new
+size; a DKIM signature that covers `Subject` no longer verifies, so does any other signature over the header
+(S/MIME and PGP sign the body, which is unchanged); to rules, webhooks and other mail clients the copy is a new
+arrival in that folder; with several `Subject` fields only the first changes. The prefix and the subject are never
+logged.
+
 ## 5. Layers (who may call what)
 
 ```
@@ -137,6 +169,7 @@ Errors: `{ "error": "<code>", "message": "<fixed text>", "retryable": bool }` wi
 | `POST /api/v1/accounts/:id/messages/:mid/copy` | write | same shape |
 | `POST /api/v1/accounts/:id/messages/:mid/flags` | write | `{ add: [], remove: [] }` (`\Seen`, `\Flagged`, `\Answered`, `\Draft`, keywords; `\Deleted` refused) |
 | `GET /api/v1/accounts/:id/rules` | read | rules of the account |
+| `POST /api/v1/accounts/:id/messages/:mid/subject-prefix` | write | `{ prefix, expect_message_id?, dry_run?, expect_sha256? }` → the message is replaced by a copy whose Subject starts with the prefix (§4 "Subject prefix"): new id, `uid`, `size`, `sha256` |
 | `POST /api/v1/accounts/:id/rules` | admin | create |
 | `GET/PATCH/DELETE /api/v1/accounts/:id/rules/:rid` | read/admin | one rule |
 | `POST /api/v1/accounts/:id/rules/:rid/test` | admin | evaluate against the newest N messages of its folder; never acts |
@@ -421,7 +454,7 @@ be ignored).
 
 ## 12. Not in v1 (decided, listed so nobody builds it by accident)
 
-Delete / expunge, sending mail, OAuth2 (XOAUTH2) mailbox login for Microsoft 365, webhooks as a
+Delete / expunge as an operation of its own (the subject prefix of §4 removes exactly the original it replaced), sending mail, OAuth2 (XOAUTH2) mailbox login for Microsoft 365, webhooks as a
 rule action, regular expressions in rules, IDLE push (the engine polls), bulk operations, multi-replica
 operation (one process owns the SQLite file and the connections).
 
@@ -498,6 +531,7 @@ mailmanager folders <account> [--counts] | folders status <account> [--folder IN
 mailmanager messages list <account> [--folder INBOX] [--unseen] [--from …] [--subject …] [--limit N] [--after-uid N]
 mailmanager messages get <account> <mid> [--html] [--headers] | raw <account> <mid> -o file.eml
 mailmanager messages move <account> <mid> <folder> | flag <account> <mid> [--add \Seen] [--remove \Flagged]
+mailmanager messages subject-prefix <account> <mid> <prefix> [--dry-run] [--expect-sha256 <hex>]
 mailmanager rules list|get|create|update|delete|test <account> … (create/update take --file rule.json)
 mailmanager rule-runs <account> | audit [--actor …] [--action …]
 ```

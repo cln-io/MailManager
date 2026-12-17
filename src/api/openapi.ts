@@ -111,6 +111,9 @@ export function buildOpenApi(config: Config): Obj {
     '/api/v1/accounts/{id}/messages/{mid}/flags': {
       post: op('Add / remove flags', 'write', { parameters: [ACCOUNT, MID], ...body({ type: 'object', properties: { add: { type: 'array', items: { type: 'string' } }, remove: { type: 'array', items: { type: 'string' } }, expect_message_id: { type: 'string' } } }) }, { 200: ok('done', ref('WriteResult')), ...errors(400, 404, 409) }),
     },
+    '/api/v1/accounts/{id}/messages/{mid}/subject-prefix': {
+      post: op('Put a prefix in front of the Subject: the message is replaced in its folder by a changed copy (new UID, new size; its DKIM signature no longer verifies). dry_run: nothing is written', 'write', { parameters: [ACCOUNT, MID], ...body(ref('SubjectPrefixBody')) }, { 200: ok('done', ref('SubjectPrefixResult')), ...errors(400, 404, 409, 413, 502, 504) }),
+    },
     '/api/v1/accounts/{id}/rules': {
       get: op('Rules of the account', 'read', { parameters: [ACCOUNT] }, { 200: ok('rules', { type: 'object' }), ...errors(404) }),
       post: op('Create a rule', 'admin', { parameters: [ACCOUNT], ...body(ruleBody) }, { 201: ok('rule', { type: 'object' }), ...errors(400, 404) }),
@@ -204,6 +207,14 @@ export function buildOpenApi(config: Config): Obj {
         PgpKeyReport: { type: 'object', properties: { account: { type: 'string' }, enabled: { type: 'boolean' }, keys: { type: 'array', items: { type: 'object', properties: { index: { type: 'integer' }, fingerprint: { type: ['string', 'null'] }, key_ids: { type: 'array', items: { type: 'string' } }, algorithm: { type: ['string', 'null'] }, created_at: { type: ['string', 'null'] }, expires_at: { type: ['string', 'null'] }, usable: { type: 'boolean' }, reason: { type: ['string', 'null'], enum: ['unreadable', 'bad_passphrase', 'expired', 'no_encryption_subkey', null] } } } } } },
         MoveBody: { type: 'object', required: ['destination'], additionalProperties: false, properties: { destination: { type: 'string' }, expect_message_id: { type: 'string' } } },
         WriteResult: { type: 'object', properties: { ok: { const: true }, new_id: { type: ['string', 'null'] } } },
+        SubjectPrefixBody: { type: 'object', required: ['prefix'], additionalProperties: false, properties: { prefix: { type: 'string', minLength: 1, maxLength: 40 }, expect_message_id: { type: 'string' }, dry_run: { type: 'boolean' }, expect_sha256: { type: 'string', pattern: '^[0-9a-f]{64}$' } } },
+        SubjectPrefixResult: {
+          type: 'object',
+          properties: {
+            ok: { const: true }, changed: { type: 'boolean' }, dry_run: { type: 'boolean' }, new_id: { type: ['string', 'null'] }, folder: { type: 'string' },
+            uidvalidity: { type: 'integer' }, uid: { type: ['integer', 'null'] }, size: { type: 'integer' }, sha256: { type: 'string' }, recovered: { type: 'boolean' },
+          },
+        },
         Webhook: { type: 'object', properties: { id: { type: 'integer' }, account_id: { type: 'string' }, ...webhookFields, url_has_query: { type: 'boolean' }, state: { type: 'string', enum: ['active', 'disabled', 'blocked_host', 'no_secret', 'engine_off'] }, created_at: { type: 'string' }, updated_at: { type: 'string' }, last_delivery_at: { type: ['string', 'null'] }, last_status_code: { type: ['integer', 'null'] }, last_error: { type: ['string', 'null'] }, consecutive_failures: { type: 'integer' } } },
         WebhookDelivery: { type: 'object', properties: { id: { type: 'integer' }, delivery_id: { type: 'string' }, webhook_id: { type: 'integer' }, account_id: { type: 'string' }, folder: { type: 'string' }, uidvalidity: { type: 'integer' }, uid: { type: 'integer' }, received_at: { type: ['string', 'null'] }, size: { type: 'integer' }, status: { type: 'string', enum: ['pending', 'delivered', 'failed', 'held'] }, attempts: { type: 'integer' }, last_status_code: { type: ['integer', 'null'] }, last_error: { type: ['string', 'null'] }, next_attempt_at: { type: ['string', 'null'] }, created_at: { type: 'string' }, updated_at: { type: 'string' }, delivered_at: { type: ['string', 'null'] } } },
         ErrorGroup: { type: 'object', properties: { id: { type: 'integer' }, fingerprint: { type: 'string' }, level: { type: 'string' }, ch: { type: 'string' }, code: { type: ['string', 'null'] }, template: { type: 'string' }, frame: { type: ['string', 'null'] }, count: { type: 'integer' }, first_seen: { type: 'string' }, last_seen: { type: 'string' }, versions: { type: 'array', items: { type: 'string' } }, last_request_id: { type: ['string', 'null'] }, last_run_id: { type: ['string', 'null'] }, account_id: { type: ['string', 'null'] }, state: { type: 'string', enum: ['open', 'acknowledged', 'resolved'] }, state_at: { type: ['string', 'null'] }, state_by: { type: ['string', 'null'] } } },

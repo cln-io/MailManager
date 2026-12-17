@@ -67,6 +67,16 @@ export const flagsBody = z.strictObject({
   expect_message_id: MESSAGE_ID_HEADER.optional(),
 }).refine(v => v.add.length + v.remove.length > 0, { message: 'add or remove at least one flag', path: ['add'] });
 
+export const subjectPrefixBody = z.strictObject({
+  /** Checked again (printable, no space at either end, not an encoded word) by MailService. */
+  prefix: z.string().min(1).max(40),
+  expect_message_id: MESSAGE_ID_HEADER.optional(),
+  /** true: nothing is written; the reply says what the changed message would be. */
+  dry_run: z.boolean().optional(),
+  /** The `sha256` a dry run answered: the call is refused (409 conflict) when the change would give other bytes. */
+  expect_sha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+});
+
 /** An opaque message id has this shape (MailService decodes it; this only keeps junk out of the call). */
 function messageIdParam(raw: unknown): string {
   const id = String(raw ?? '');
@@ -164,6 +174,14 @@ export function registerMailRoutes(router: Router, deps: Deps): void {
   router.post('/accounts/:id/messages/:mid/copy', requireRole('write'), asyncRoute(async (req, res) => {
     const body = parseBody(moveBody, req);
     res.json(await mail.copy(principalOf(res), accountIdParam(req.params.id), messageIdParam(req.params.mid), body.destination, body.expect_message_id, callOptions(req, res)));
+  }));
+
+  // Replaces the message in its folder by a copy whose Subject starts with the prefix (SCOPE §4 "Subject prefix").
+  router.post('/accounts/:id/messages/:mid/subject-prefix', requireRole('write'), asyncRoute(async (req, res) => {
+    const body = parseBody(subjectPrefixBody, req);
+    res.json(await mail.prefixSubject(principalOf(res), accountIdParam(req.params.id), messageIdParam(req.params.mid), body.prefix, {
+      expectMessageId: body.expect_message_id, dryRun: body.dry_run === true, expectSha256: body.expect_sha256,
+    }, callOptions(req, res)));
   }));
 
   router.post('/accounts/:id/messages/:mid/flags', requireRole('write'), asyncRoute(async (req, res) => {

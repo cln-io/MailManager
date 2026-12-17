@@ -62,6 +62,7 @@ succeed. A 429 and some 503 replies carry `Retry-After` (seconds).
 | `internal` | 500 | a bug; the log has the details | no |
 | `mailbox_auth_failed` | 502 | the mail server refused the login | no |
 | `mailbox_refused` | 502 | the mail server refused the command | no |
+| `partial_write` | 502 | a subject prefix stored the changed copy but could not remove the original: both may be in the folder; the same call again finishes it without a second copy | yes |
 | `no_credential` | 503 | `MAILMANAGER_IMAP_CREDENTIALS` has no entry for the account's user@host | no |
 | `mailbox_unavailable` | 503 | the mail server cannot be reached right now | yes |
 | `no_pgp_key` | 503 | no configured PGP key of this account matches the message (or it is encrypted to a passphrase only) | no |
@@ -411,6 +412,40 @@ Body `{ "add": ["\\Seen", "triaged"], "remove": ["\\Flagged"], "expect_message_i
 System flags `\Seen`, `\Flagged`, `\Answered`, `\Draft` (`\Deleted` is refused: there is no delete), or keywords
 (letters, digits, `$ _ . -`, 1–64 characters). Reply `{ "ok": true, "new_id": "<the same id>" }` (flags do not
 change the UID).
+
+### `POST /api/v1/accounts/:id/messages/:mid/subject-prefix` — write, audited
+
+Puts a prefix in front of the message's Subject. IMAP cannot change a stored message, so the message is replaced in
+its folder: a copy with the changed Subject is stored (same flags, same arrival time), confirmed, and only then the
+original is removed (docs/SCOPE.md §4 "Subject prefix").
+
+```bash
+curl -sS -X POST -H "Authorization: Bearer $MM_KEY" -H 'Content-Type: application/json' \
+  -d '{"prefix":"[PHISHING]","expect_message_id":"<abc@mail.example.test>"}' \
+  "$MM/api/v1/accounts/soc/messages/m_WyJJTkJPWCIsMSw0Ml0/subject-prefix"
+```
+
+Body: `prefix` (required; 1–40 printable characters, no line break, no space at either end), `expect_message_id`,
+`dry_run` (true: nothing is written), `expect_sha256` (64 hex characters: refuse with 409 `conflict` unless the
+changed message has exactly this SHA-256 — the value a dry run answered).
+
+```json
+{ "ok": true, "changed": true, "dry_run": false, "new_id": "m_WyJJTkJPWCIsMSw0M10", "folder": "INBOX",
+  "uidvalidity": 1, "uid": 43, "size": 18233, "sha256": "9f2c…", "recovered": false }
+```
+
+- `changed: false` — the Subject already started with the prefix: nothing was written, `new_id` / `uid` are the
+  message's own, `size` / `sha256` those of the message as it is.
+- `dry_run: true` — `new_id` and `uid` are null; `size` and `sha256` are those the changed message would have.
+- `recovered: true` — an earlier call had stored the copy and then failed; this call reused it and removed the
+  original.
+- The change gives the message a **new UID and a new size**; the old id answers 404 `message_not_found`. **A DKIM
+  signature that covers Subject no longer verifies.** Only the first `Subject` field changes; a message without one
+  gets one. To rules, webhooks and other mail clients the copy is a new arrival.
+- Errors: 400 `invalid_argument` (prefix), 409 `message_changed` / `stale_message_id` / `conflict`, 413 `too_large`
+  (the changed message is over the limit), 502 `mailbox_refused` (among others: **the server has no UIDPLUS**, so
+  one message cannot be removed safely — nothing was changed), 502 `partial_write` (the copy is stored, the original
+  is still there: send the same call again; it stores no second copy).
 
 ---
 

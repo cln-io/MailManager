@@ -36,6 +36,7 @@ export const AUDIT_ACTIONS: Readonly<Record<string, { changes: boolean }>> = Obj
   'message.move': { changes: true },
   'message.copy': { changes: true },
   'message.flags': { changes: true },
+  'message.subject_prefix': { changes: true },
   'folder.create': { changes: true },
   'message.raw': { changes: false },
   'message.attachment': { changes: false },

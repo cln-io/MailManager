@@ -136,7 +136,7 @@ export function makeDeps(o: FakeOpts = {}): Deps {
       return testResult;
     },
     listFolders: unused, createFolder: unused, listMessages: unused, getMessage: unused, getRaw: unused, getAttachment: unused, getDecryptedRaw: unused,
-    move: unused, copy: unused, setFlags: unused, folderStatus: unused, listSince: unused,
+    move: unused, copy: unused, setFlags: unused, prefixSubject: unused, folderStatus: unused, listSince: unused,
     connectionStates: () => Object.fromEntries(accounts.map(a => [a.id, { connected: true, last_used_at: NOW }])),
     drop: async () => {},
     close: async () => {},

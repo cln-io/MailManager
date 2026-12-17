@@ -57,6 +57,42 @@ export function normalizeFlags(list: unknown): string[] {
   return out;
 }
 
+export const MAX_SUBJECT_PREFIX_CHARS = 40;
+/** A prefix with a character outside ASCII travels as ONE RFC 2047 encoded word (75 characters at most). */
+export const MAX_SUBJECT_PREFIX_ENCODED_BYTES = 44;
+/** Control, format (zero-width, bidi), line / paragraph separator, surrogate, private-use and unassigned characters. */
+const NOT_PRINTABLE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Cs}\p{Co}\p{Cn}]/u;
+
+/** null = acceptable; otherwise a fixed reason (for tests and logs). */
+export function subjectPrefixProblem(prefix: unknown): string | null {
+  if (typeof prefix !== 'string' || prefix.length === 0) return 'empty';
+  if (prefix !== prefix.trim()) return 'outer_space';
+  if (prefix.length > MAX_SUBJECT_PREFIX_CHARS) return 'too_long';
+  if (NOT_PRINTABLE.test(prefix) || LONE_SURROGATE.test(prefix)) return 'not_printable';
+  // A prefix must not read as (part of) an RFC 2047 encoded word.
+  if (prefix.includes('=?') || prefix.includes('?=')) return 'encoded_word';
+  if (/[^\u0020-\u007e]/.test(prefix) && Buffer.byteLength(prefix, 'utf8') > MAX_SUBJECT_PREFIX_ENCODED_BYTES) return 'too_long';
+  return null;
+}
+
+/**
+ * A Subject prefix: 1 to 40 printable characters, no line break or other control character, no space at either
+ * end, not an encoded word; with a character outside ASCII at most 44 UTF-8 bytes.
+ */
+export function checkSubjectPrefix(prefix: unknown): string {
+  if (subjectPrefixProblem(prefix) !== null) {
+    throw new MailError('invalid_argument', 'The subject prefix is not valid (1 to 40 printable characters, no line break, no space at either end).');
+  }
+  return prefix as string;
+}
+
+/** A SHA-256 digest as 64 lower-case hex characters, or throws. undefined stays undefined. */
+export function checkSha256(value: unknown, what: string): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'string' || !/^[0-9a-f]{64}$/.test(value)) throw new MailError('invalid_argument', `${what} is not a SHA-256 digest (64 lower-case hex characters).`);
+  return value;
+}
+
 /** A free-text search term (from / to / subject / text): bounded, no control characters. undefined stays undefined. */
 export function checkSearchTerm(value: unknown): string | undefined {
   if (value === undefined || value === null || value === '') return undefined;

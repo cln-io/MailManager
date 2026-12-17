@@ -15,7 +15,7 @@ async function code(p: Promise<unknown>): Promise<ErrorCode> {
 
 interface StubMsg { uid: number; subject: string; messageId: string; size: number; flags: Set<string>; source: Buffer }
 
-function stub(opts: { caps?: string[]; uidValidity?: number; count?: number; openReadOnlyAlways?: boolean } = {}) {
+function stub(opts: { caps?: string[]; uidValidity?: number; count?: number; openReadOnlyAlways?: boolean; append?: 'appenduid' | 'guess' | 'refuse' | 'lost'; deleteFails?: boolean } = {}) {
   let uidValidity = BigInt(opts.uidValidity ?? 42);
   const msgs = new Map<number, StubMsg>();
   for (let i = 1; i <= (opts.count ?? 0); i++) {
@@ -45,8 +45,11 @@ function stub(opts: { caps?: string[]; uidValidity?: number; count?: number; ope
         }
         return all.filter(u => u >= lo && u <= Number(b));
       }
-      if (q.header) return all.filter(u => msgs.get(u)!.messageId.includes((q.header as Record<string, string>)['message-id']));
-      return all;
+      let hit = all;
+      if (q.header) hit = hit.filter(u => msgs.get(u)!.messageId.includes((q.header as Record<string, string>)['message-id']));
+      if (typeof q.larger === 'number') hit = hit.filter(u => msgs.get(u)!.size > (q.larger as number));
+      if (typeof q.smaller === 'number') hit = hit.filter(u => msgs.get(u)!.size < (q.smaller as number));
+      return hit;
     },
     async fetchAll(range: string, query: Record<string, unknown>, o: unknown) {
       calls.push(['fetchAll', range, query, o]);
@@ -70,6 +73,21 @@ function stub(opts: { caps?: string[]; uidValidity?: number; count?: number; ope
     async messageCopy(range: string, dest: string) { calls.push(['messageCopy', range, dest]); return false as const; },
     async messageFlagsAdd(range: string, flags: string[]) { calls.push(['messageFlagsAdd', range, flags]); return true; },
     async messageFlagsRemove(range: string, flags: string[]) { calls.push(['messageFlagsRemove', range, flags]); return false; },
+    async append(path: string, content: Buffer, flags: string[], idate: Date | undefined) {
+      calls.push(['append', path, content, flags, idate]);
+      if (opts.append === 'refuse') return false as const;
+      const uid = Math.max(0, ...msgs.keys()) + 1;
+      // 'lost': the server said OK but the message is nowhere (the confirmation must not trust the answer alone).
+      if (opts.append !== 'lost') msgs.set(uid, { uid, subject: 'copy', messageId: '<m1@x.test>', size: content.length, flags: new Set(flags), source: Buffer.from(content) });
+      // 'guess': no APPENDUID; imapflow then answers a UID it derived from a sequence number, without a UIDVALIDITY.
+      return opts.append === 'guess' || opts.append === 'lost' ? { destination: path, uid: 999 } : { destination: path, uidValidity, uid };
+    },
+    async messageDelete(range: string, o: unknown) {
+      calls.push(['messageDelete', range, o]);
+      if (opts.deleteFails) return false;
+      msgs.delete(Number(range));
+      return true;
+    },
     async mailboxCreate(path: string) { calls.push(['mailboxCreate', path]); return { path, created: false }; },
     async list() { return [{ path: 'INBOX', name: 'INBOX', delimiter: '/', flags: new Set<string>(), specialUse: '\\Inbox' }, { path: 'Junk', name: 'Junk', delimiter: '/', flags: new Set(['\\Noselect']), specialUse: '\\Junk' }]; },
     async noop() { calls.push(['noop']); },
@@ -204,6 +222,84 @@ describe('ImapBackend (stub client)', () => {
     const s = stub({ count: 1 });
     expect(await code(s.backend.move(ref(10), 'Nowhere'))).toBe('folder_not_found');
     expect(await s.backend.move(ref(10), 'Done')).toEqual({ folder: 'Done', uidvalidity: 7, uid: 5 });
+  });
+
+  describe('replace', () => {
+    const changed = Buffer.from('Subject: [X] s1\r\n\r\nbody');
+
+    it('stores the copy with the original\'s flags and arrival time, confirms it, then removes ONLY the original by UID', async () => {
+      const s = stub({ count: 2 });
+      s.msgs.get(10)!.flags = new Set(['\\Seen', '$Tag', '\\Recent']);
+      const out = await s.backend.replace(ref(10), changed);
+      expect(out).toEqual({ ref: { folder: 'INBOX', uidvalidity: 42, uid: 21 }, size: changed.length, recovered: false });
+      const append = s.calls.find(c => c[0] === 'append')!;
+      expect(append[1]).toBe('INBOX');
+      expect((append[2] as Buffer).equals(changed)).toBe(true);
+      expect(append[3]).toEqual(['\\Seen', '$Tag']);          // \Recent is the server's own
+      expect(append[4]).toEqual(new Date(0));
+      expect(s.calls.filter(c => c[0] === 'messageDelete')).toEqual([['messageDelete', '10', { uid: true }]]);
+      expect([...s.msgs.keys()]).toEqual([20, 21]);
+      // The folder was opened read-write, and the order is append → confirm → remove.
+      expect(s.calls.find(c => c[0] === 'mailboxOpen')).toEqual(['mailboxOpen', 'INBOX', false]);
+      const names = s.calls.map(c => c[0]);
+      expect(names.indexOf('append')).toBeLessThan(names.indexOf('messageDelete'));
+      expect(names.slice(names.indexOf('append') + 1, names.indexOf('messageDelete'))).toEqual(['fetchOne']);
+    });
+
+    it('without UIDPLUS: refused before anything is stored (a plain EXPUNGE would remove other \\Deleted messages)', async () => {
+      const s = stub({ count: 1, caps: ['IMAP4rev1', 'MOVE'] });
+      expect(await code(s.backend.replace(ref(10), changed))).toBe('mailbox_refused');
+      expect(s.calls.some(c => c[0] === 'append' || c[0] === 'messageDelete' || c[0] === 'messageFlagsAdd')).toBe(false);
+    });
+
+    it('a refused APPEND leaves the original untouched (mailbox_refused, not partial_write)', async () => {
+      const s = stub({ count: 1, append: 'refuse' });
+      expect(await code(s.backend.replace(ref(10), changed))).toBe('mailbox_refused');
+      expect(s.calls.some(c => c[0] === 'messageDelete')).toBe(false);
+      expect([...s.msgs.keys()]).toEqual([10]);
+    });
+
+    it('no APPENDUID: the copy is found by its bytes, never by the UID imapflow guessed', async () => {
+      const s = stub({ count: 1, append: 'guess' });
+      const out = await s.backend.replace(ref(10), changed);
+      expect(out.ref.uid).toBe(11);
+      expect([...s.msgs.keys()]).toEqual([11]);
+    });
+
+    it('a copy that cannot be confirmed: partial_write and the original stays', async () => {
+      const s = stub({ count: 1, append: 'lost' });
+      expect(await code(s.backend.replace(ref(10), changed))).toBe('partial_write');
+      expect(s.calls.some(c => c[0] === 'messageDelete')).toBe(false);
+      expect([...s.msgs.keys()]).toEqual([10]);
+    });
+
+    it('the original cannot be removed: partial_write (retryable), both in the folder; the repeat stores no second copy', async () => {
+      const s = stub({ count: 1, deleteFails: true });
+      const err = await s.backend.replace(ref(10), changed).then(() => { throw new Error('expected a MailError'); }, e => e as MailError);
+      expect(err).toMatchObject({ code: 'partial_write', retryable: true });
+      expect([...s.msgs.keys()]).toEqual([10, 11]);
+      const again = stub({ count: 1 });
+      again.msgs.set(11, { uid: 11, subject: 'copy', messageId: '<m1@x.test>', size: changed.length, flags: new Set(), source: Buffer.from(changed) });
+      expect(await again.backend.replace(ref(10), changed)).toEqual({ ref: { folder: 'INBOX', uidvalidity: 42, uid: 11 }, size: changed.length, recovered: true });
+      expect(again.calls.some(c => c[0] === 'append')).toBe(false);
+      expect([...again.msgs.keys()]).toEqual([11]);
+    });
+
+    it('a message of the same size but other bytes is not taken for the copy', async () => {
+      const s = stub({ count: 1 });
+      const other = Buffer.from(changed); other[other.length - 1] ^= 1;
+      s.msgs.set(11, { uid: 11, subject: 'other', messageId: '<m1@x.test>', size: other.length, flags: new Set(), source: other });
+      const out = await s.backend.replace(ref(10), changed);
+      expect(out).toMatchObject({ ref: { uid: 12 }, recovered: false });
+      expect([...s.msgs.keys()]).toEqual([11, 12]);
+    });
+
+    it('stale UIDVALIDITY and a missing UID are refused before anything is stored', async () => {
+      const s = stub({ count: 1 });
+      expect(await code(s.backend.replace(ref(10, 41), changed))).toBe('stale_message_id');
+      expect(await code(s.backend.replace(ref(99), changed))).toBe('message_not_found');
+      expect(s.calls.some(c => c[0] === 'append')).toBe(false);
+    });
   });
 
   it('turns imapflow `false` answers into mailbox_refused', async () => {

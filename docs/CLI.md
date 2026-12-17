@@ -35,7 +35,7 @@ Exit codes: `0` ok, `1` API error (`error: <code> — <message>`, plus `hint: re
 request may succeed later), `2` usage (bad arguments, missing token, a change without `--yes` off a terminal),
 `3` cannot reach the server (the message names only the URL's origin).
 
-Commands that change something (`accounts create|update|delete`, `messages move|copy|flag`, `rules
+Commands that change something (`accounts create|update|delete`, `messages move|copy|flag|subject-prefix`, `rules
 create|update|delete`) ask `[y/N]` on a terminal; without a terminal they refuse unless `--yes` is given.
 
 `mailmanager help` lists every command; `mailmanager help <command>` shows its options and an example.
@@ -74,6 +74,7 @@ create|update|delete`) ask `[y/N]` on a terminal; without a terminal they refuse
 | `messages move <account> <mid> <folder> [--expect-message-id]` | `mailmanager messages move soc m_WyJJTkJPWCIsMSw0Ml0 Archive/2026` |
 | `messages copy <account> <mid> <folder> [--expect-message-id]` | `mailmanager messages copy soc m_WyJJTkJPWCIsMSw0Ml0 Evidence` |
 | `messages flag <account> <mid> [--add F]… [--remove F]…` | `mailmanager messages flag soc m_WyJJTkJPWCIsMSw0Ml0 --add '\Seen' --remove '\Flagged'` |
+| `messages subject-prefix <account> <mid> <prefix> [--dry-run] [--expect-sha256 hex] [--expect-message-id]` | `mailmanager messages subject-prefix soc m_WyJJTkJPWCIsMSw0Ml0 '[PHISHING]' --dry-run` |
 | `rules list <account>` | `mailmanager rules list soc` |
 | `rules get <account> <rid>` | `mailmanager rules get soc 3 > rule.json` |
 | `rules create <account> [--file rule.json]` | `mailmanager rules create soc --file rule.json` |

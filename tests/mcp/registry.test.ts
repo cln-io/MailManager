@@ -35,6 +35,15 @@ describe('tool groups on the real tool set', () => {
     } finally { await h.close(); }
   });
 
+  it('no tool changes a Subject: the subject prefix is REST and CLI only, with every group on', async () => {
+    const h = await startMcpHarness({ MAILMANAGER_MCP_ENABLE_MOVE: 'true', MAILMANAGER_MCP_ENABLE_DOWNLOADS: 'true' });
+    try {
+      const tools = await h.listTools(await h.tokenFor('admin'));
+      expect(tools.filter(t => /prefix|subject|replace|rename/i.test(t.name)).map(t => t.name)).toEqual([]);
+      expect(tools.filter(t => t.annotations?.readOnlyHint === false).map(t => t.name).sort()).toEqual(MOVE_TOOLS);
+    } finally { await h.close(); }
+  });
+
   it('a group can require its own scope and its own user group', async () => {
     const h = await startMcpHarness({ MAILMANAGER_MCP_SCOPE_RULES: 'mail-rules', MAILMANAGER_MCP_USER_GROUP_LOCAL: 'mail-ops' });
     try {

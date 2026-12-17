@@ -129,7 +129,7 @@ describe('every CLI command against the real app', () => {
     await both(['messages', 'list', 'soc'], 'Win a prize');
     const page = (await cli(['messages', 'list', 'soc', '--json'])).json;
     expect(page.messages.map((m: { subject: string }) => m.subject)).toEqual(['Win a prize', 'older one']);
-    const prize = page.messages[0].id as string;
+    let prize = page.messages[0].id as string;
     const small = await cli(['messages', 'list', 'soc', '--limit', '1']);
     expect(small.out).toMatch(/next page: --before-uid \d+/);
     expect((await cli(['messages', 'list', 'soc', '--subject', 'older', '--json'])).json.messages).toHaveLength(1);
@@ -155,6 +155,19 @@ describe('every CLI command against the real app', () => {
 
     await both(['messages', 'copy', 'soc', prize, 'Evidence'], /copied; new id: m_/);
     expect(h.fake.messages('soc', 'Evidence')).toHaveLength(1);
+
+    const plan = await cli(['messages', 'subject-prefix', 'soc', prize, '[PHISHING]', '--dry-run', '--json']);
+    expect(plan.json).toMatchObject({ ok: true, changed: true, dry_run: true, new_id: null });
+    expect((await cli(['messages', 'subject-prefix', 'soc', prize, '[PHISHING]', '--dry-run'])).out).toMatch(/^would change; size: \d+; sha256: [0-9a-f]{64}/);
+    expect(h.fake.messages('soc', 'INBOX').some(m => m.subject === '[PHISHING] Win a prize')).toBe(false);
+    const prefixed = await cli(['messages', 'subject-prefix', 'soc', prize, '[PHISHING]', '--expect-sha256', plan.json.sha256, '--expect-message-id', '<prize-1@phish.example.test>', '--yes', '--json']);
+    expect(prefixed.code).toBe(0);
+    expect(prefixed.json).toMatchObject({ ok: true, changed: true, dry_run: false, new_id: expect.stringMatching(/^m_/), sha256: plan.json.sha256, recovered: false });
+    expect(h.fake.messages('soc', 'INBOX').some(m => m.subject === '[PHISHING] Win a prize')).toBe(true);
+    await both(['messages', 'subject-prefix', 'soc', prefixed.json.new_id, '[PHISHING]'], 'unchanged: the subject already starts with the prefix');
+    await both(['messages', 'subject-prefix', 'soc', prefixed.json.new_id, '[2nd]'], /subject prefixed; new id: m_\S+; uid: \d+; size: \d+/);
+    prize = h.fake.messages('soc', 'INBOX').filter(m => m.subject === '[2nd] [PHISHING] Win a prize').map(m => encodeMessageId(m.ref))[0];
+    expect(prize).toMatch(/^m_/);
 
     const moved = await cli(['messages', 'move', 'soc', prize, 'Archive', '--expect-message-id', '<prize-1@phish.example.test>', '--yes', '--json']);
     expect(moved.code).toBe(0);

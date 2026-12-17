@@ -8,6 +8,9 @@
  * - Search filters follow IMAP: case-insensitive substrings for from / to / subject / text / header, SINCE and
  *   BEFORE on the arrival day, keyset `before_uid`, newest first.
  * - move / copy return the new ref (as a UIDPLUS server would); a missing destination is folder_not_found.
+ * - replace stores the changed copy (flags and arrival time kept, next UID), then removes the original; it needs
+ *   UIDPLUS, reuses a byte-identical copy already in the folder, and `failNextReplaceRemoval` makes it stop
+ *   between the two steps (partial_write, both messages in the folder).
  * - `failNext(accountId, code)` makes the next backend call (or connection open) throw MailError(code);
  *   `mailbox_unavailable` also kills the connection (usable() turns false), like a dropped socket.
  */
@@ -18,6 +21,7 @@ import {
   type MailBackendFactory, type MailConfig, type MessageQuery, type MessageRef,
 } from '../../src/types.js';
 import { parseHeaderBlock } from '../../src/mail/parse.js';
+import { readSubject } from '../../src/mail/subject.js';
 
 export interface FakeAttachment {
   filename?: string;
@@ -91,6 +95,8 @@ interface FakeAccount {
   closes: number;
   live: Set<FakeBackend>;
   capabilities: string[];
+  /** The next replace stores its copy and then fails to remove the original. */
+  replaceRemovalFailures: number;
 }
 
 export interface FakeMail {
@@ -106,6 +112,8 @@ export interface FakeMail {
   delayNext(accountId: string, ms: number): void;
   expunge(accountId: string, folder: string, uid: number): void;
   setCapabilities(accountId: string, caps: string[]): void;
+  /** The next replace stores the changed copy, then throws partial_write with the original still in the folder. */
+  failNextReplaceRemoval(accountId: string): void;
   stats(accountId: string): { opens: number; closes: number; live: number };
 }
 
@@ -415,6 +423,26 @@ class FakeBackend implements MailBackend {
     for (const f of remove) msg.flags.delete(f);
   }
 
+  async replace(ref: MessageRef, content: Buffer): Promise<{ ref: MessageRef; size: number; recovered: boolean }> {
+    await this.enter('replace');
+    const { folder, msg } = this.message(ref);
+    if (!this.acct.capabilities.includes('UIDPLUS')) throw fail('mailbox_refused', 'The mailbox server does not support UIDPLUS; the original could not be removed without expunging other messages. Nothing was changed.');
+    let copy = [...folder.messages.values()].find(m => m.uid !== ref.uid && m.raw.equals(content));
+    const recovered = copy !== undefined;
+    if (!copy) {
+      const uid = folder.uidnext++;
+      const subject = readSubject(content) ?? '';
+      copy = { ...msg, uid, raw: Buffer.from(content), flags: new Set(msg.flags), subject, hay: { ...msg.hay, subject: subject.toLowerCase() } };
+      folder.messages.set(uid, copy);
+    }
+    if (this.acct.replaceRemovalFailures > 0) {
+      this.acct.replaceRemovalFailures--;
+      throw fail('partial_write', 'The changed copy was stored but the original was not removed: both may be in the folder. Repeating the call finishes the change without storing another copy.');
+    }
+    folder.messages.delete(ref.uid);
+    return { ref: { folder: folder.path, uidvalidity: folder.uidvalidity, uid: copy.uid }, size: copy.raw.length, recovered };
+  }
+
   async createFolder(path: string): Promise<void> {
     await this.enter('createFolder');
     if (!this.acct.folders.has(path)) this.acct.folders.set(path, newFolder(path, null));
@@ -433,7 +461,7 @@ export function createFakeMail(): FakeMail {
   function acct(id: string): FakeAccount {
     let a = accounts.get(id);
     if (!a) {
-      a = { folders: new Map([['INBOX', newFolder('INBOX', '\\Inbox')]]), failures: [], methodFailures: new Map(), delays: [], opens: 0, closes: 0, live: new Set(), capabilities: ['IMAP4rev1', 'MOVE', 'UIDPLUS', 'SPECIAL-USE'] };
+      a = { folders: new Map([['INBOX', newFolder('INBOX', '\\Inbox')]]), failures: [], methodFailures: new Map(), delays: [], opens: 0, closes: 0, live: new Set(), capabilities: ['IMAP4rev1', 'MOVE', 'UIDPLUS', 'SPECIAL-USE'], replaceRemovalFailures: 0 };
       accounts.set(id, a);
     }
     return a;
@@ -536,6 +564,9 @@ export function createFakeMail(): FakeMail {
     },
     setCapabilities(accountId, caps) {
       acct(accountId).capabilities = [...caps];
+    },
+    failNextReplaceRemoval(accountId) {
+      acct(accountId).replaceRemovalFailures++;
     },
     stats(accountId) {
       const a = acct(accountId);

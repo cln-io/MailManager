@@ -72,7 +72,10 @@ behaviour itself is specified in docs/SCOPE.md. Reports and fixes are welcome (C
   service definition.
 - An expired session is recognised as a redirect or a 401 / 403 from the proxy; this has not been checked against
   a real Authentik outpost.
-- No account delete, folder create, copy or visual rule builder in the UI (deliberate; use the API or the CLI).
+- No account delete, folder create, copy, subject prefix or visual rule builder in the UI (deliberate; use the API or the CLI).
+- Subject prefix: not a rule action and not an MCP tool; refused on a server without UIDPLUS; between its two steps
+  the folder briefly holds the original and the changed copy, and a call that fails there leaves both until it is
+  repeated (502 `partial_write`); MailManager's own rules and webhooks treat the copy as a new arrival.
 - Without `X-Authentik-Uid` the UI identifies a user by a digest of the user name (user names never appear in logs).
 - Without `MAILMANAGER_PUBLIC_URL` the UI can only read: every change answers 403 (with a startup warning and a
   diagnose finding).

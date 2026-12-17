@@ -273,7 +273,7 @@ Writes (move, copy, flags, create folder) need all three:
    -H 'Content-Type: application/json' -d '{"allow_writes":true}'`
 3. A caller with role `write` (an API key with `"role":"write"`, or a token in `MAILMANAGER_GROUP_WRITE`).
 
-Missing one answers 403 `writes_disabled`, `account_writes_disabled` or `forbidden`. There is no delete and no send.
+Missing one answers 403 `writes_disabled`, `account_writes_disabled` or `forbidden`. There is no delete and no send; a subject prefix (docs/API.md) replaces a message by a changed copy and needs a mail server with UIDPLUS.
 Every write leaves an audit row (`mailmanager audit`). Try one move by hand (`mailmanager messages move soc <mid>
 <folder>`) before letting a service do it.
 

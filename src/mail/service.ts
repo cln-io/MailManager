@@ -20,16 +20,18 @@ import {
   type Account, type AccountStore, type AccountTestResult, type AuditLog, type BinaryResult, type CallOptions,
   type Config, type ConnectionState, type ErrorCode, type MailBackend, type MailBackendFactory, type MailService,
   type MessageDetail, type MessagePage, type PgpInfo, type MessageQuery, type MessageRef, type MessageSummary, type Principal,
-  type Role, type WriteResult, type BackendSummary,
+  type Role, type SubjectPrefixResult, type WriteResult, type BackendSummary,
 } from '../types.js';
 import { isSlow, log } from '../log.js';
 import { asMailError, causeCode, stageOfOpenError, StagedMailError } from './errors.js';
 import { decodeMessageId, encodeMessageId } from './message-id.js';
 import { extractAttachment, parseMail, partsOf, sha256Hex } from './parse.js';
 import * as pgp from './pgp/index.js';
+import { prefixSubject } from './subject.js';
 import { AccountSlot, Deadline, closeQuietly, connectionStamp, safeUsable } from './pool.js';
 import {
-  checkFolderPath, checkHeaderNames, checkSearchDate, checkSearchTerm, checkUid, normalizeFlags, normalizeMessageId,
+  checkFolderPath, checkHeaderNames, checkSearchDate, checkSearchTerm, checkSha256, checkSubjectPrefix, checkUid, normalizeFlags,
+  normalizeMessageId,
 } from './validate.js';
 import type { MailOpEvent } from '../diagnose/trace.js';
 
@@ -62,7 +64,7 @@ const REQUEST_CODES: ReadonlySet<ErrorCode> = new Set<ErrorCode>([
 ]);
 
 type Kind = 'read' | 'write';
-type AuditAction = 'message.move' | 'message.copy' | 'message.flags' | 'folder.create' | 'message.raw' | 'message.attachment' | 'message.decrypt';
+type AuditAction = 'message.move' | 'message.copy' | 'message.flags' | 'message.subject_prefix' | 'folder.create' | 'message.raw' | 'message.attachment' | 'message.decrypt';
 
 function clampLimit(v: unknown, def: number, max: number): number {
   if (v === undefined || v === null) return def;
@@ -626,6 +628,64 @@ export function createMailService(deps: MailServiceDeps): MailService {
       await messageWrite(p, account, 'setFlags', 'message.flags', ref, args, expect, o, b => b.setFlags(ref, addF, removeF));
       const result: WriteResult = { ok: true, new_id: messageId };
       return result;
+    },
+
+    async prefixSubject(p, accountId, messageId, prefix, opts, o) {
+      const ref = decodeMessageId(messageId);
+      checkSubjectPrefix(prefix);
+      const expect = checkExpect(opts?.expectMessageId);
+      const expectSha = checkSha256(opts?.expectSha256, 'expect_sha256');
+      const dryRun = opts?.dryRun === true;
+      const action = 'message.subject_prefix';
+      const args = { message: messageId, prefix };
+      const account = auditedGate(p, accountId, 'write', 'write', o, action, args);
+      return onConnection(account, dryRun ? 'prefixSubjectDryRun' : 'prefixSubject', 'write', o, async (b, d) => {
+        const refuse = (code: ErrorCode, message: string): MailError => {
+          recordRefusal(p, o, action, account.id, args, code);
+          return new MailError(code, message);
+        };
+        const summary = await b.getSummary(ref);
+        checkRef(ref, summary);
+        try {
+          assertSameMessage(summary, expect);
+        } catch (e) {
+          recordRefusal(p, o, action, account.id, args, 'message_changed');
+          throw e;
+        }
+        // Asked before anything is read or stored, on a dry run too: a caller learns it before it plans the change.
+        if (!b.capabilities().some(c => c.toUpperCase() === 'UIDPLUS')) {
+          throw refuse('mailbox_refused', 'The mailbox server does not support UIDPLUS; the original could not be removed without expunging other messages. Nothing was changed.');
+        }
+        const raw = await b.fetchRaw(ref, cfg.maxMessageBytes);
+        const out = prefixSubject(raw.raw, prefix);
+        const base = { ok: true as const, dry_run: dryRun, folder: ref.folder, uidvalidity: ref.uidvalidity };
+        if (!out.changed) {
+          // Already there: nothing to write, nothing to audit. The message keeps its id.
+          const same: SubjectPrefixResult = { ...base, changed: false, new_id: messageId, uid: ref.uid, size: raw.size, sha256: sha256Hex(raw.raw), recovered: false };
+          return same;
+        }
+        if (out.raw.length > cfg.maxMessageBytes) throw refuse('too_large', 'The changed message would be larger than the configured limit.');
+        const sha256 = sha256Hex(out.raw);
+        if (expectSha !== undefined && expectSha !== sha256) {
+          throw refuse('conflict', 'The changed message would not be the expected one (expect_sha256 differs); nothing was done.');
+        }
+        if (dryRun) {
+          const planned: SubjectPrefixResult = { ...base, changed: true, new_id: null, uid: null, size: out.raw.length, sha256, recovered: false };
+          return planned;
+        }
+        d.throwIfFired();
+        const h = beginAudit(p, o, action, account.id, args);
+        try {
+          const res = await b.replace(ref, out.raw);
+          h.done('ok');
+          log.mail.info('message replaced with a subject prefix', { account: account.id, uid: ref.uid, new_uid: res.ref.uid, recovered: res.recovered });
+          const done: SubjectPrefixResult = { ...base, changed: true, new_id: encodeMessageId(res.ref), uidvalidity: res.ref.uidvalidity, uid: res.ref.uid, size: res.size, sha256, recovered: res.recovered };
+          return done;
+        } catch (e) {
+          h.done('error', d.fired ? 'timeout' : asMailError(e).code);
+          throw e;
+        }
+      }, ref.folder);
     },
 
     async folderStatus(p, accountId, folder, o) {

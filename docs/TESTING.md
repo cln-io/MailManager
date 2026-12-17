@@ -87,7 +87,7 @@ counted check with planted canaries over a mixed workload of successes and failu
 | `list-search` | newest-first listing, keyset paging, every filter incl. non-ASCII, a 3000-message folder (timed) |
 | `pull-flow` | the pull flow over HTTP: `folder-status` = server STATUS, `after_uid` oldest-first paging, mail appended later picked up from the cursor, raw bytes, move with `expect_message_id`, `folder_not_found` on both routes |
 | `read` | parsed text, html + headers, attachments + sha256, raw bytes, text clip, no `\Seen` set, byte cap |
-| `writes` | move / copy / flags, `expect_message_id`, stale ids, concurrent deletes, writes off, the poor profile |
+| `writes` | move / copy / flags, subject prefix (bytes, flags, arrival time, a foreign `\Deleted` message survives, half-done change finished, refused without UIDPLUS), `expect_message_id`, stale ids, concurrent deletes, writes off, the poor profile |
 | `lifecycle` | idle close, reuse, server kick before a read / write, stalled write not retried, accounts isolated, serialisation |
 | `rules` | engine end to end: live move, consecutive polls, dry run, header conditions, writes off, cursor restart, recreated folder, partial apply resumes after the last completed action (one copy) |
 | `rest-cli` | an HTTP walk and a CLI walk: test → folders → list → get → move |

@@ -175,7 +175,7 @@ mailmanager webhooks test soc <id>                                  # a signed p
 503 `mailbox_unavailable`, 504 `timeout`) or the connection failed, with exponential backoff and a cap, honouring
 `Retry-After`.
 
-**Writes (move, copy, flags, create folder): never retry blindly.** After a timeout, a dropped connection or any 5xx,
+**Writes (move, copy, flags, create folder, subject prefix): never retry blindly.** After a timeout, a dropped connection or any 5xx,
 you do not know whether the write happened. Reconcile first:
 
 1. Search the **source** folder by Message-ID.
@@ -188,6 +188,15 @@ you do not know whether the write happened. Reconcile first:
 For **copy** the same check matters more: a blind retry makes a second copy. Check the destination first.
 **Flags** are idempotent on the server (setting `\Seen` twice is harmless), so one retry after reading the message's
 `flags` is safe.
+
+**Subject prefix** is the one write made to be repeated: after a timeout, a dropped connection or a 5xx
+(`partial_write` included), look the message up by Message-ID in its folder and send the same call with the id you
+find. A message that already carries the prefix answers `changed: false`; a changed copy left behind by the failed
+call is reused, never stored twice. If the lookup finds two messages (the original and the copy), send the call with the id of the ORIGINAL (the one
+whose subject lacks the prefix): the call on the copy answers `changed: false` and leaves the original where it is.
+Remember that the call gives the message a new UID and size: update whatever you stored about it, and expect your own
+polling to see the copy as a new message (compare `sha256` of the reply with the SHA-256 of what you fetch, or ask a
+`dry_run` first and note its `sha256` before the real call).
 
 A 4xx is never fixed by repeating the same request.
 
@@ -209,6 +218,7 @@ A 4xx is never fixed by repeating the same request.
 | 413 `too_large` | the message is over the size limit | handle without the body (summary fields are still listed) |
 | 429 `rate_limited` | over the per-caller limit | wait `Retry-After`, then continue |
 | 502 `mailbox_auth_failed` / `mailbox_refused` | the mail server refused the login / the command | alert the operator; a write is reconciled as in §4 |
+| 502 `partial_write` | a subject prefix stored its copy but the original is still there | send the same call again (§4) |
 | 503 `no_credential` | no password configured for the account | alert the operator |
 | 503 `mailbox_unavailable` | the mail server is unreachable | retry reads with backoff; reconcile writes |
 | 503 `not_configured` | MailManager's configuration has errors (or the token keys cannot be read) | alert; retry later if `retryable` |

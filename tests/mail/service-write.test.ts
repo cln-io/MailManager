@@ -1,7 +1,8 @@
+import { createHash } from 'node:crypto';
 import { describe, it, expect } from '@jest/globals';
 import { decodeMessageId, encodeMessageId } from '../../src/mail/message-id.js';
 import { MailError, type ErrorCode } from '../../src/types.js';
-import { ADMIN, WRITE, rig } from './support.js';
+import { ADMIN, READ, WRITE, rig } from './support.js';
 
 async function code(p: Promise<unknown>): Promise<ErrorCode> {
   try { await p; } catch (e) { expect(e).toBeInstanceOf(MailError); return (e as MailError).code; }
@@ -139,5 +140,122 @@ describe('MailService writes', () => {
     expect(r.fake.messages('soc', 'INBOX')).toHaveLength(1);
     expect(r.audit.rows.map(x => [x.action, x.outcome, x.code])).toEqual([['message.move', 'error', 'mailbox_unavailable']]);
     expect(r.accounts.notes).toContainEqual({ id: 'soc', ok: false, code: 'mailbox_unavailable' });
+  });
+});
+
+describe('MailService.prefixSubject', () => {
+  const P = '[PHISHING]';
+
+  it('replaces the message by a copy with the prefixed Subject: new id, uid, size and sha256; flags kept; audited', async () => {
+    const r = setup();
+    await r.mail.setFlags(WRITE, 'soc', r.id, ['\\Seen', '$Tag'], []);
+    const before = r.fake.messages('soc', 'INBOX')[0];
+    const res = await r.mail.prefixSubject(WRITE, 'soc', r.id, P, { expectMessageId: r.mid });
+    const after = r.fake.messages('soc', 'INBOX');
+    expect(after).toHaveLength(1);
+    expect(after[0].uid).toBeGreaterThan(before.uid);
+    expect(after[0].subject).toBe('[PHISHING] to handle');
+    expect(after[0].flags.sort()).toEqual(['$Tag', '\\Seen'].sort());
+    expect(after[0].message_id).toBe(r.mid);
+    expect(after[0].raw.length).toBe(before.raw.length + P.length + 1);
+    expect(res).toEqual({
+      ok: true, changed: true, dry_run: false, new_id: encodeMessageId(after[0].ref), folder: 'INBOX', uidvalidity: before.ref.uidvalidity,
+      uid: after[0].uid, size: after[0].raw.length, sha256: createHash('sha256').update(after[0].raw).digest('hex'), recovered: false,
+    });
+    expect(r.audit.rows.map(x => [x.action, x.outcome, x.code]).slice(-1)).toEqual([['message.subject_prefix', 'ok', null]]);
+    // The old id is gone; the new one reads as the same message with the new subject.
+    expect(await code(r.mail.getMessage(WRITE, 'soc', r.id, {}))).toBe('message_not_found');
+    expect(await r.mail.getMessage(WRITE, 'soc', res.new_id!, {})).toMatchObject({ subject: '[PHISHING] to handle', message_id: r.mid, seen: true });
+  });
+
+  it('is a no-op on an already prefixed message: same id, nothing written, no audit row', async () => {
+    const r = setup();
+    const first = await r.mail.prefixSubject(WRITE, 'soc', r.id, P);
+    const rows = r.audit.rows.length;
+    const again = await r.mail.prefixSubject(WRITE, 'soc', first.new_id!, P);
+    expect(again).toEqual({ ...first, changed: false, recovered: false });
+    expect(r.fake.messages('soc', 'INBOX').map(m => m.uid)).toEqual([first.uid]);
+    expect(r.audit.rows).toHaveLength(rows);
+  });
+
+  it('dry run: nothing written or audited; its sha256 and size are those of the real change; expect_sha256 pins it', async () => {
+    const r = setup();
+    const before = r.fake.messages('soc', 'INBOX')[0];
+    const plan = await r.mail.prefixSubject(WRITE, 'soc', r.id, P, { dryRun: true });
+    expect(plan).toMatchObject({ ok: true, changed: true, dry_run: true, new_id: null, uid: null, size: before.raw.length + P.length + 1 });
+    expect(r.fake.messages('soc', 'INBOX').map(m => [m.uid, m.subject])).toEqual([[before.uid, 'to handle']]);
+    expect(r.audit.rows).toEqual([]);
+    expect(await code(r.mail.prefixSubject(WRITE, 'soc', r.id, '[OTHER]', { expectSha256: plan.sha256 }))).toBe('conflict');
+    expect(r.fake.messages('soc', 'INBOX').map(m => m.uid)).toEqual([before.uid]);
+    expect(r.audit.rows.map(x => [x.action, x.outcome, x.code])).toEqual([['message.subject_prefix', 'refused', 'conflict']]);
+    const done = await r.mail.prefixSubject(WRITE, 'soc', r.id, P, { expectSha256: plan.sha256 });
+    expect(done).toMatchObject({ changed: true, dry_run: false, sha256: plan.sha256, size: plan.size });
+  });
+
+  it('the original cannot be removed: partial_write, both in the folder; repeating the call finishes without a second copy', async () => {
+    const r = setup();
+    const before = r.fake.messages('soc', 'INBOX')[0];
+    r.fake.failNextReplaceRemoval('soc');
+    const err = await r.mail.prefixSubject(WRITE, 'soc', r.id, P).then(() => { throw new Error('expected a MailError'); }, e => e as MailError);
+    expect(err).toMatchObject({ code: 'partial_write', status: 502, retryable: true });
+    expect(err.message).toMatch(/both may be in the folder/);
+    expect(r.fake.messages('soc', 'INBOX').map(m => m.subject)).toEqual(['to handle', '[PHISHING] to handle']);
+    expect(r.audit.rows.map(x => [x.action, x.outcome, x.code])).toEqual([['message.subject_prefix', 'error', 'partial_write']]);
+    const done = await r.mail.prefixSubject(WRITE, 'soc', r.id, P);
+    expect(done).toMatchObject({ changed: true, recovered: true, uid: before.uid + 1 });
+    expect(r.fake.messages('soc', 'INBOX').map(m => [m.uid, m.subject])).toEqual([[before.uid + 1, '[PHISHING] to handle']]);
+  });
+
+  it('a server without UIDPLUS is refused before anything is stored, on a dry run too', async () => {
+    const r = setup();
+    r.fake.setCapabilities('soc', ['IMAP4rev1', 'MOVE']);
+    expect(await code(r.mail.prefixSubject(WRITE, 'soc', r.id, P))).toBe('mailbox_refused');
+    expect(await code(r.mail.prefixSubject(WRITE, 'soc', r.id, P, { dryRun: true }))).toBe('mailbox_refused');
+    expect(r.fake.messages('soc', 'INBOX').map(m => m.subject)).toEqual(['to handle']);
+    expect(r.audit.rows.map(x => [x.action, x.outcome, x.code])).toEqual([
+      ['message.subject_prefix', 'refused', 'mailbox_refused'], ['message.subject_prefix', 'refused', 'mailbox_refused'],
+    ]);
+  });
+
+  it('message_changed, a bad prefix, a bad expect_sha256, stale and missing ids: nothing is done', async () => {
+    const r = setup();
+    expect(await code(r.mail.prefixSubject(WRITE, 'soc', r.id, P, { expectMessageId: '<other@x.test>' }))).toBe('message_changed');
+    expect(await code(r.mail.prefixSubject(WRITE, 'soc', r.id, 'a\r\nBcc: x@x.test'))).toBe('invalid_argument');
+    expect(await code(r.mail.prefixSubject(WRITE, 'soc', r.id, ''))).toBe('invalid_argument');
+    expect(await code(r.mail.prefixSubject(WRITE, 'soc', r.id, P, { expectSha256: 'ABC' }))).toBe('invalid_argument');
+    expect(r.fake.messages('soc', 'INBOX').map(m => m.subject)).toEqual(['to handle']);
+    expect(r.audit.rows.map(x => [x.action, x.outcome, x.code])).toEqual([['message.subject_prefix', 'refused', 'message_changed']]);
+    r.fake.bumpUidValidity('soc', 'INBOX');
+    expect(await code(r.mail.prefixSubject(WRITE, 'soc', r.id, P))).toBe('stale_message_id');
+    const r2 = setup();
+    r2.fake.expunge('soc', 'INBOX', decodeMessageId(r2.id).uid);
+    expect(await code(r2.mail.prefixSubject(WRITE, 'soc', r2.id, P))).toBe('message_not_found');
+  });
+
+  it('needs role write and both write switches; a read caller and a switched-off service are refused and audited', async () => {
+    const r = setup();
+    expect(await code(r.mail.prefixSubject(READ, 'soc', r.id, P))).toBe('forbidden');
+    expect(await code(r.mail.prefixSubject(READ, 'soc', r.id, P, { dryRun: true }))).toBe('forbidden');
+    const off = rig({ mail: { writesEnabled: false } });
+    const ref = off.fake.addMessage('soc', 'INBOX', { from: 'a@x.test', subject: 's' });
+    expect(await code(off.mail.prefixSubject(WRITE, 'soc', encodeMessageId(ref), P))).toBe('writes_disabled');
+    expect(off.fake.messages('soc', 'INBOX').map(m => m.subject)).toEqual(['s']);
+    expect(r.audit.rows.map(x => [x.action, x.outcome, x.code])).toEqual([
+      ['message.subject_prefix', 'refused', 'forbidden'], ['message.subject_prefix', 'refused', 'forbidden'],
+    ]);
+  });
+
+  it('a message over the size limit after the change is too_large; a failure in the replace audits the error', async () => {
+    const r = setup();
+    r.fake.failNextCall('soc', 'replace', 'mailbox_unavailable');
+    expect(await code(r.mail.prefixSubject(WRITE, 'soc', r.id, P))).toBe('mailbox_unavailable');
+    expect(r.fake.messages('soc', 'INBOX').map(m => m.subject)).toEqual(['to handle']);
+    expect(r.audit.rows.map(x => [x.action, x.outcome, x.code])).toEqual([['message.subject_prefix', 'error', 'mailbox_unavailable']]);
+    const size = r.fake.messages('soc', 'INBOX')[0].raw.length;
+    const tight = rig({ mail: { maxMessageBytes: size + 5 } });
+    const ref = tight.fake.addMessage('soc', 'INBOX', { from: 'a@x.test', subject: 'to handle', headers: { 'Message-ID': '<abc-123@x.test>' } });
+    expect(tight.fake.messages('soc', 'INBOX')[0].raw.length).toBeLessThanOrEqual(size + 5);
+    expect(await code(tight.mail.prefixSubject(WRITE, 'soc', encodeMessageId(ref), P))).toBe('too_large');
+    expect(tight.fake.messages('soc', 'INBOX')).toHaveLength(1);
   });
 });

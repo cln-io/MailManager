@@ -874,6 +874,28 @@ export const COMMANDS: Command[] = [
       out(ctx, r.json, () => ctx.print('flags changed'));
     },
   },
+  {
+    name: 'messages subject-prefix', args: ['account', 'mid', 'prefix'], summary: 'put a prefix in front of the Subject: the message is replaced by a changed copy (role write)',
+    example: 'mailmanager messages subject-prefix soc m_WyJJTkJPWCIsMSw0Ml0 \'[PHISHING]\' --dry-run',
+    options: {
+      'dry-run': { type: 'boolean', desc: 'write nothing; say what the changed message would be' },
+      'expect-sha256': { type: 'string', arg: 'hex', desc: 'refuse (409) unless the changed message has this SHA-256 (from a dry run)' },
+      ...EXPECT,
+    },
+    async run(ctx, [account, mid, prefix], v) {
+      const dryRun = bool(v, 'dry-run') === true;
+      if (!dryRun && !(await confirmOrStop(ctx, 'Replace the message by a copy with the prefixed Subject (new id, new size, DKIM signature no longer valid)?'))) return EXIT.ok;
+      const r = await ctx.client.request('POST', `/accounts/${enc(account)}/messages/${enc(mid)}/subject-prefix`, {
+        body: { prefix, expect_message_id: str(v, 'expect-message-id'), dry_run: dryRun ? true : undefined, expect_sha256: str(v, 'expect-sha256') },
+      });
+      out(ctx, r.json, () => {
+        const j = r.json as { changed?: unknown; dry_run?: unknown; new_id?: unknown; uid?: unknown; size?: unknown; sha256?: unknown; recovered?: unknown };
+        if (j.changed !== true) ctx.print('unchanged: the subject already starts with the prefix');
+        else if (j.dry_run === true) ctx.print(`would change; size: ${clean(j.size ?? null)}; sha256: ${clean(j.sha256 ?? null)}`);
+        else ctx.print(`subject prefixed${j.recovered === true ? ' (an earlier half-done change was finished)' : ''}; new id: ${clean(j.new_id ?? null)}; uid: ${clean(j.uid ?? null)}; size: ${clean(j.size ?? null)}`);
+      });
+    },
+  },
 
   // ---- rules
   {
