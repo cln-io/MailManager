@@ -153,3 +153,21 @@ added later cannot leak by accident. `tests/diagnose/` plants canary values (hos
 subject, folder name, issuer URL) and checks that none appears in any reply or captured log line;
 `tests/diagnose/harness.test.ts` does the same on the real app with a token carrying a planted user name, e-mail
 address and display name (signed, wrong audience, unsigned, unknown API key, over REST and MCP).
+
+### The secret scrub (every diagnose answer, the bundle and doctor)
+
+As a second layer behind the field-by-field construction, every answer under `/api/v1/diagnose` (the report, state,
+network, the log ring and history, the error log and its NDJSON export, the trace), the bundle and the offline
+`doctor --bundle` pass a secret scrub (`src/diagnose/secret-scrub.ts`). Its list is the configured secrets RESOLVED
+the way the server reads them (`src/secrets.ts`): the inline value, a variable holding a file path, or the variable
+unset and a file named after it in `SECRETS_DIR`, plus every file a JSON secret names. It holds every API key value,
+IMAP password, webhook signing secret, the UI proxy secret, PGP private-key material and passphrases, the diagnose
+token key and any other secret-kind variable. Each value is removed as written and in its base64 (standard and
+URL-safe), hex and URL-encoded forms, so a secret quoted inside an encoded error message is still removed. The list
+is resolved per answer, kept in memory only for that answer, and never logged or counted. Secret-shaped text is
+removed whatever its value: `mm_…` API keys, PEM / armored blocks, and any opaque run of 32 or more key characters
+(32 is the shortest secret the service accepts). `doctor` reads the same files; a secret file it cannot read is
+named in the bundle's `secrets_not_readable_here` (and as a failed check), and the pattern rules still apply.
+`tests/diagnose/bundle-secrets.test.ts` provisions every secret in all three ways, plants each value in a log line,
+an error sample, a finding text and a config warning — plain and encoded — and checks that no form appears in the
+API bundle, the doctor bundle or the other answers.

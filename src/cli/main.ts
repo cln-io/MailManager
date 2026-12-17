@@ -1,6 +1,7 @@
 /**
  * `mailmanager` — a thin client of the MailManager REST API (SCOPE §15, docs/CLI.md). It has no logic of its own and
- * never opens a mailbox or the database: what it shows is what the server answers.
+ * never opens a mailbox or the database: what it shows is what the server answers. The one exception is `doctor`
+ * (src/diagnose/doctor.ts): it reads the data directory READ-ONLY, for when the server cannot answer.
  *
  * main(argv, io) is the whole program (index.ts only builds the real io); tests run it in process.
  * Exit codes: 0 ok, 1 API error, 2 usage, 3 cannot reach the server.
@@ -131,7 +132,7 @@ export async function main(argv: string[], io: CliIo): Promise<number> {
     }
 
     const base = resolveBase(typeof v.url === 'string' ? v.url : undefined, io.env);
-    const token = resolveToken(typeof v.token === 'string' ? v.token : undefined, io);
+    const token = cmd.local ? null : resolveToken(typeof v.token === 'string' ? v.token : undefined, io);
     if (token) secrets.push(token);
     const client: Client = createClient(base, token, io, CLI_VERSION);
     const columns = io.stdout.columns ?? (/^\d+$/.test(io.env.COLUMNS ?? '') ? Number(io.env.COLUMNS) : 120);

@@ -21,7 +21,7 @@
  * and is never part of a bundle.
  */
 import type { Db } from '../db.js';
-import { ENV_VARS } from '../env-vars.js';
+import { resolveSecrets, scrubSecrets } from './secret-scrub.js';
 import type { Tokenizer, TokenClass } from './tokens.js';
 
 export const BUNDLE_FORMAT = 'mailmanager-diagnostic-bundle/1';
@@ -30,29 +30,14 @@ export interface Known { cls: TokenClass; value: string }
 
 export interface KnownValues {
   values: Known[];
-  /** Values replaced by [secret] wherever they appear (passwords, API keys, webhook secrets, proxy secret). */
+  /** Secret forms replaced by [secret] wherever they appear (resolveSecrets: values + encoded forms). */
   secrets: string[];
+  /** Credential usernames, removed after the known values (they are tokenized there first). */
+  usernames?: string[];
+  /** Secret variables whose file could not be read here (names only). */
+  unreadable?: string[];
   /** Strings never scrubbed (the public build commit). */
   keep: string[];
-}
-
-/** Secret-marked variables of the catalog (their values and their JSON leaves are secrets). */
-function secretVarNames(): string[] {
-  const list = ENV_VARS as unknown as ReadonlyArray<{ name?: unknown; secret?: unknown }>;
-  return Array.isArray(list) ? list.filter(v => v && v.secret === true && typeof v.name === 'string').map(v => v.name as string) : [];
-}
-
-function jsonLeaves(raw: string): string[] {
-  try {
-    const out: string[] = [];
-    const walk = (v: unknown): void => {
-      if (typeof v === 'string') out.push(v);
-      else if (Array.isArray(v)) v.forEach(walk);
-      else if (v && typeof v === 'object') for (const [k, x] of Object.entries(v)) { if (typeof x === 'string' || typeof x === 'object') walk(x); void k; }
-    };
-    walk(JSON.parse(raw));
-    return out;
-  } catch { return []; }
 }
 
 const safeAll = <T>(db: Db | null, sql: string, ...args: Array<string | number>): T[] => {
@@ -61,7 +46,7 @@ const safeAll = <T>(db: Db | null, sql: string, ...args: Array<string | number>)
 };
 
 /** Every private value of this installation the scrubber must know, from config.db, audit.db and the environment. */
-export function collectKnownValues(o: { config: Db | null; audit: Db | null; env: NodeJS.ProcessEnv; authIssuer?: string; jwksUrl?: string; webhookHosts?: string[]; apiKeyNames?: string[]; gitSha?: string | null }): KnownValues {
+export function collectKnownValues(o: { config: Db | null; audit: Db | null; env: NodeJS.ProcessEnv; authIssuer?: string; jwksUrl?: string; webhookHosts?: string[]; apiKeyNames?: string[]; gitSha?: string | null; extraSecrets?: string[] }): KnownValues {
   const values: Known[] = [];
   const add = (cls: TokenClass, v: unknown): void => { if (typeof v === 'string' && v.trim().length >= 2) values.push({ cls, value: v.trim() }); };
   for (const a of safeAll<{ id: string; name: string; host: string; username: string }>(o.config, 'SELECT id, name, host, username FROM accounts')) {
@@ -88,14 +73,7 @@ export function collectKnownValues(o: { config: Db | null; audit: Db | null; env
       if (at > 0) { add('user', k.slice(0, at)); add('host', k.slice(at + 1).replace(/:\d+$/, '')); }
     }
   } catch { /* not JSON: a config error */ }
-  const secrets: string[] = [];
-  for (const name of secretVarNames()) {
-    const raw = o.env[name];
-    if (!raw || !raw.trim()) continue;
-    const v = raw.trim();
-    if (!v.startsWith('/')) secrets.push(v);
-    for (const leaf of jsonLeaves(v)) if (leaf.length >= 6 && !leaf.startsWith('/')) secrets.push(leaf);
-  }
+  const resolved = resolveSecrets(o.env, o.extraSecrets ?? []);
   const seen = new Set<string>();
   const dedup = values.filter(k => {
     const key = `${k.cls}\u0000${k.cls === 'host' || k.cls === 'user' ? k.value.toLowerCase() : k.value}`;
@@ -103,7 +81,7 @@ export function collectKnownValues(o: { config: Db | null; audit: Db | null; env
     seen.add(key);
     return true;
   });
-  return { values: dedup, secrets: [...new Set(secrets)].filter(s => s.length >= 4), keep: o.gitSha ? [o.gitSha] : [] };
+  return { values: dedup, secrets: resolved.forms, usernames: resolved.usernameForms, unreadable: resolved.unreadable, keep: o.gitSha ? [o.gitSha] : [] };
 }
 
 function jsonLeavesWithKey(raw: string, key: string): string[] {
@@ -128,7 +106,6 @@ const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/g;
 const IPV4_RE = /(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])/g;
 const IPV6_RE = /(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?![0-9A-Fa-f:])/g;
 const DOMAIN_RE = new RegExp(`(?<![A-Za-z0-9_@-])(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\\.)+(?:${TLDS})(?![A-Za-z0-9-])`, 'gi');
-const LONG_RE = /(?<![A-Za-z0-9])[A-Za-z0-9+_=-]{40,}(?![A-Za-z0-9])/g;
 const PGP_RE = /(?<![A-Za-z0-9-])(?:0x)?(?:[0-9A-Fa-f]{40}|[0-9A-Fa-f]{16})(?![A-Za-z0-9])/g;
 const TOKEN_RE = /^(?:host|user|folder|key|caller|hook|pgp|text|acct)-[0-9a-f]{8}$/;
 
@@ -136,14 +113,12 @@ export interface Scrubber { text(s: string): string; deep<T>(v: T): T }
 
 export function createScrubber(known: KnownValues, tk: Tokenizer): Scrubber {
   const keep = new Set(known.keep);
-  const secretRes = [...known.secrets].sort((a, b) => b.length - a.length).map(s => new RegExp(esc(s), 'g'));
   const valueRes = [...known.values].sort((a, b) => b.value.length - a.value.length).map(k => ({
     re: new RegExp(`${B}${esc(k.value)}${A}`, k.cls === 'host' || k.cls === 'user' ? 'gi' : 'g'), token: tk.token(k.cls, k.value),
   }));
   const text = (input: string): string => {
     if (!input || keep.has(input) || TOKEN_RE.test(input)) return input;
-    let s = input;
-    for (const re of secretRes) s = s.replace(re, '[secret]');
+    let s = scrubSecrets(input, known.secrets, keep);
     for (const v of valueRes) s = s.replace(v.re, v.token);
     s = s.replace(URL_RE, m => {
       try { const u = new URL(m); return `${u.protocol}//${TOKEN_RE.test(u.hostname) ? u.hostname : tk.token('host', u.hostname)}${u.pathname.length > 1 || u.search ? '/[path]' : ''}`; } catch { return '[url]'; }
@@ -152,8 +127,8 @@ export function createScrubber(known: KnownValues, tk: Tokenizer): Scrubber {
     s = s.replace(IPV4_RE, m => (m.split('.').every(p => Number(p) <= 255) ? tk.token('host', m) : m));
     s = s.replace(IPV6_RE, m => (/::|[a-f]/i.test(m) && (m.match(/:/g) ?? []).length >= 2 && !/^\d+(?::\d+)+$/.test(m) ? tk.token('host', m) : m));
     s = s.replace(DOMAIN_RE, m => tk.token('host', m));
-    s = s.replace(LONG_RE, m => (keep.has(m) ? m : '[redacted]'));
     s = s.replace(PGP_RE, m => (keep.has(m) ? m : tk.token('pgp', m)));
+    for (const f of known.usernames ?? []) if (s.includes(f)) s = s.split(f).join('[user]');
     return s;
   };
   const deep = <T>(v: T): T => {

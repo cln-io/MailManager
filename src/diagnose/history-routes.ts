@@ -12,6 +12,7 @@
  * some accounts sees, changes, exports and purges only groups (and samples) of those accounts, and only from each
  * account's creation on; instance-level groups are for unrestricted admins only.
  */
+import { secretScrubberFor } from './bundle-server.js';
 import type { Request, Response, Router } from 'express';
 import { z } from 'zod';
 import { asyncRoute, parseBody, principalOf, requireRole, sendError } from '../api/http.js';
@@ -58,7 +59,8 @@ export function registerHistoryRoutes(router: Router, deps: Deps, requireUnrestr
       const page = queryLogHistory(diagDb(deps), q, accountCreatedAt(deps));
       res.set('Cache-Control', 'no-store');
       if (q.format === 'ndjson') {
-        res.type('application/x-ndjson').send(page.lines.map(l => JSON.stringify(l)).join('\n') + (page.lines.length ? '\n' : ''));
+        const scrub = secretScrubberFor(deps);
+        res.type('application/x-ndjson').send(page.lines.map(l => JSON.stringify(scrub(l))).join('\n') + (page.lines.length ? '\n' : ''));
         return;
       }
       res.json({ enabled: deps.config.logHistory.maxLines > 0, stats: deps.diag?.logStore.stats() ?? null, ...page });
@@ -80,11 +82,12 @@ export function registerHistoryRoutes(router: Router, deps: Deps, requireUnrestr
     try {
       const scope = errorScopeOf(deps, p);
       const db = diagDb(deps);
+      const scrub = secretScrubberFor(deps);
       const lines: string[] = [];
       let before: number | undefined;
       for (;;) {
         const page = listErrorGroups(db, { limit: 500, ...(before !== undefined ? { before_id: before } : {}) }, scope);
-        for (const g of page.groups) lines.push(JSON.stringify(getErrorGroup(db, g.id, scope)));
+        for (const g of page.groups) lines.push(JSON.stringify(scrub(getErrorGroup(db, g.id, scope))));
         if (page.next_before_id === null) break;
         before = page.next_before_id;
       }

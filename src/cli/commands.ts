@@ -389,6 +389,54 @@ export const COMMANDS: Command[] = [
     },
   },
   {
+    name: 'doctor', args: [], local: true,
+    summary: 'offline check of the data directory (read-only; for a server that does not start); exit 0 ok, 1 problems, 4 nothing readable',
+    example: 'mailmanager doctor --data-dir /data --bundle -o bundle.json',
+    options: {
+      'data-dir': { type: 'string', arg: 'dir', desc: 'the data volume (default: the directory of MAILMANAGER_DB_PATH, /data)' },
+      bundle: { type: 'boolean', desc: 'write the paste-safe bundle (same format as GET /api/v1/diagnose/bundle)' },
+      output: { type: 'string', short: 'o', arg: 'file', desc: 'with --bundle: write it to this file (else stdout)' },
+      'quick-check': { type: 'boolean', desc: 'also run PRAGMA quick_check on every file (reads every page)' },
+    },
+    async run(ctx, _pos, v) {
+      const { runDoctor, doctorBundle } = await import('../diagnose/doctor.js');
+      const r = runDoctor({ env: ctx.io.env as NodeJS.ProcessEnv, dataDir: str(v, 'data-dir'), quickCheck: v['quick-check'] === true });
+      try {
+        if (v.bundle === true) {
+          const bytes = new TextEncoder().encode(`${JSON.stringify(doctorBundle(r, ctx.io.env as NodeJS.ProcessEnv), null, 2)}\n`);
+          const file = str(v, 'output');
+          if (file) {
+            try { ctx.io.writeFile(file, bytes); } catch { throw new CliError(EXIT.usage, 'cannot write the -o file'); }
+            ctx.io.stderr.write(`wrote ${bytes.length} bytes (paste-safe)\n`);
+          } else ctx.io.stdout.write(bytes);
+          return r.exit;
+        }
+        if (ctx.json) { ctx.printJson(r.report); return r.exit; }
+        const rep = r.report;
+        ctx.print(`data directory ${rep.data_dir}${rep.server_running ? ' (a server is running on it)' : ''}`);
+        ctx.printLines(table(['FILE', 'OPENED', 'BYTES', 'WAL', 'SCHEMA', 'CHECK'], rep.files.map(f => [f.file, f.opened ?? (f.present ? `error ${f.error}` : 'missing'), String(f.bytes ?? '-'), String(f.wal_bytes ?? '-'), f.schema_version === null ? '-' : `${f.schema_version}/${f.schema_current}`, f.quick_check ?? '-']), { width: ctx.width, color: ctx.color }));
+        if (rep.last_runs.length) {
+          ctx.print();
+          ctx.printLines(table(['RUN', 'STATE', 'STARTED', 'LAST SEEN', 'ENDED', 'REASON', 'VERSION'], rep.last_runs.map(x => [String(x.id), x.state, x.started_at, x.last_seen_at, x.ended_at ?? '-', x.end_reason ?? '-', x.version]), { width: ctx.width, color: ctx.color }));
+        }
+        ctx.print();
+        ctx.printLines(table(['CHECK', 'OK', 'DETAIL'], rep.checks.map(c => [c.check, c.ok ? 'yes' : 'NO', c.detail]), { width: ctx.width, color: ctx.color, flex: 2 }));
+        if (rep.errors?.groups.length) {
+          ctx.print();
+          ctx.printLines(table(['ERROR', 'STATE', 'COUNT', 'LAST', 'TEMPLATE'], (rep.errors.groups as Array<{ id: number; state: string; count: number; last_at: string; template: string }>).map(g => [String(g.id), g.state, String(g.count), g.last_at, g.template]), { width: ctx.width, color: ctx.color, flex: 4 }));
+        }
+        if (rep.logs.length) {
+          ctx.print(); ctx.print('recent warn / error lines:');
+          for (const l of (rep.logs as Array<{ at: string; level: string; ch: string; msg: string; code?: string | null }>).slice(0, 20)) ctx.print(`  ${l.at} ${l.level} ${l.ch} ${clean(l.msg)}${l.code ? ` (${l.code})` : ''}`);
+        }
+        ctx.print();
+        if (!rep.findings.length) ctx.print('no problem found');
+        for (const f of rep.findings) ctx.print(`${f.level.toUpperCase()} ${f.code}: ${f.message}\n  next: ${f.fix}`);
+        return r.exit;
+      } finally { r.close(); }
+    },
+  },
+  {
     name: 'diagnose bundle', args: [], summary: 'the paste-safe diagnostic bundle as one JSON file (unrestricted admin; audited)',
     example: 'mailmanager diagnose bundle -o bundle.json',
     options: {

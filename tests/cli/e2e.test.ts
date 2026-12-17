@@ -266,6 +266,18 @@ describe('every CLI command against the real app', () => {
     expect((await cli(['accounts', 'trace', 'soc'])).code).not.toBe(0);
   });
 
+  it('doctor (offline, no server request)', async () => {
+    const empty = path.join(dir, 'doctor-empty');
+    fs.mkdirSync(empty);
+    const r = await cli(['doctor', '--data-dir', empty]);
+    expect(r.code).toBe(4);
+    expect(r.out).toContain('no_database');
+    const file = path.join(dir, 'doctor-bundle.json');
+    expect((await cli(['doctor', '--data-dir', empty, '--bundle', '-o', file])).code).toBe(4);
+    expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toMatchObject({ format: 'mailmanager-diagnostic-bundle/1', source: 'doctor' });
+    expect((await cli(['doctor', '--data-dir', empty, '--json'])).json).toMatchObject({ files: expect.any(Array) });
+  });
+
   it('diagnose bundle and legend', async () => {
     const file = path.join(dir, 'bundle.json');
     const r = await cli(['diagnose', 'bundle', '-o', file]);

@@ -52,6 +52,7 @@ create|update|delete`) ask `[y/N]` on a terminal; without a terminal they refuse
 | `diagnose network` | `mailmanager diagnose network` |
 | `diagnose bundle [-o file] [--network] [--logs warn\|all] [--since T]` | `mailmanager diagnose bundle -o bundle.json` |
 | `diagnose legend` | `mailmanager diagnose legend` |
+| `doctor [--data-dir dir] [--bundle [-o file]] [--quick-check]` (offline, read-only; exit 0 ok, 1 problems, 4 nothing readable) | `mailmanager doctor --data-dir /data` |
 | `accounts trace <id> --minutes N \| --show [--after-id] \| --stop` | `mailmanager accounts trace soc --minutes 10` |
 | `logs history [--level] [--ch] [--account] [--request-id] [--run-id] [--since] [--until] [--grep TEXT] [--limit] [--before-id]` | `mailmanager logs history --request-id req-0123456789abcdef` |
 | `errors list [--state] [--ch] [--account] [--since] [--limit] [--before-id]` | `mailmanager errors list --state open` |

@@ -25,7 +25,7 @@ import { installLogRing } from './ring.js';
 import { registerHistoryRoutes } from './history-routes.js';
 import { buildState, scopeState } from './state.js';
 import { networkTargets, runNetworkCheck, type NetworkReport } from './network.js';
-import { buildServerBundle, buildServerLegend } from './bundle-server.js';
+import { buildServerBundle, buildServerLegend, secretScrubberFor } from './bundle-server.js';
 
 import { backupDb, checkpointDb, parseDbName, storageReport, vacuumDb } from '../storage/ops.js';
 import { callerLogId, log } from '../log.js';
@@ -49,6 +49,19 @@ function requireUnrestricted(_req: Request, res: Response, next: NextFunction): 
 export function registerDiagnoseRoutes(router: Router, deps: Deps): void {
   // the ring is normally installed at startup (src/index.ts); installing here is a no-op then, and a fallback otherwise
   installLogRing(deps.config.logRingSize);
+
+  // every diagnose answer passes the resolved-secret scrub (secret-scrub.ts): the configured secrets — read the way
+  // the server reads them, files included — and secret-shaped text never leave, whatever a log line or an error
+  // message picked up. The list is resolved per answer and dropped after it.
+  router.use('/diagnose', (_req: Request, res: Response, next: NextFunction) => {
+    const json = res.json.bind(res);
+    res.json = (body?: unknown) => {
+      let out: unknown;
+      try { out = secretScrubberFor(deps)(body); } catch { out = { error: { code: 'internal', message: 'The answer could not be made paste-safe.' } }; res.status(500); }
+      return json(out);
+    };
+    next();
+  });
 
   router.get('/diagnose/whoami', requireRole('read'), (_req: Request, res: Response) => {
     try { res.json(whoami(principalOf(res), deps, authInfoOf(res)?.rule)); } catch (e) { sendError(res, e); }

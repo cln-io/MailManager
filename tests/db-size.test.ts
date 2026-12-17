@@ -268,6 +268,7 @@ describe('guard: no decision reads a pruned table', () => {
     'src/diagnose/report.ts#auditTopSubs': { n: 1, why: 'reporting: the top actor subs of the last hour in the db_cap_audit finding' },
     'src/diagnose/bundle.ts#auditCounts': { n: 1, why: 'reporting (bundle): audit events by action / outcome / actor kind' },
     'src/diagnose/bundle.ts#collectKnownValues': { n: 2, why: 'the scrubber\'s list of private values: the folders of the cursors (config tables, not pruned; read through a variable) and the callers named in audit (a pruned caller is simply not in the list, and the generic shapes still apply)' },
+    'src/diagnose/doctor.ts#runDoctor': { n: 4, why: 'reporting (offline doctor, read-only): the outbox by status, the newest stored times for the clock check (log_lines, process_runs, audit)' },
     'src/diagnose/trace.ts#createTraceStore': { n: 2, why: 'the trace view itself: running traces on start (a pruned trace row simply ends that trace early: nothing is recorded, nothing else is decided) and one trace by id for a reply' },
     'src/diagnose/trace.ts#events': { n: 1, why: 'listing (GET /diagnose/accounts/:id/trace)' },
     'src/diagnose/trace.ts#latest': { n: 1, why: 'listing (the latest trace of an account)' },

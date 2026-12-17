@@ -13,6 +13,8 @@ import { queryLogHistory } from './log-store.js';
 import type { NetworkReport } from './network.js';
 import { listProcessRuns } from './process-runs.js';
 import { processTokenizer } from './redact.js';
+import { resolveSecrets, scrubSecretsDeep } from './secret-scrub.js';
+import { installKey } from './tokens.js';
 import { buildDiagnoseReport, envRows } from './report.js';
 import { buildState } from './state.js';
 
@@ -36,7 +38,26 @@ export function serverKnownValues(deps: Deps, env: NodeJS.ProcessEnv = process.e
     webhookHosts: (deps.config.webhooks?.allowedHosts ?? []).map(h => h.host),
     apiKeyNames: (auth?.apiKeys ?? []).map(k => k.name),
     gitSha: buildInfo(env).git_sha,
+    extraSecrets: tokenKeySecret(deps),
   });
+}
+
+/** The diagnose token key (config.db settings) as a secret: it must never leave in any answer. */
+function tokenKeySecret(deps: Deps): string[] {
+  try { const k = installKey(dbsOf(deps).config, false); return k.stable ? [k.key.toString('hex')] : []; } catch { return []; }
+}
+
+/**
+ * The resolved-secret scrub of every paste-safe answer that is not a bundle (report, state, network, logs, error
+ * log, trace): secrets and secret-shaped text only — ids and names the caller may see stay as they are. The secret
+ * list is resolved per call and dropped after it.
+ */
+export function secretScrubberFor(deps: Deps): <T>(v: T) => T {
+  const env = deps.env ?? process.env;
+  const forms = resolveSecrets(env, tokenKeySecret(deps)).forms;
+  const sha = buildInfo(env).git_sha;
+  const keep = new Set<string>(sha ? [sha] : []);
+  return <T>(v: T): T => scrubSecretsDeep(v, forms, keep);
 }
 
 export function buildServerBundle(deps: Deps, opts: BundleOptions = {}): Record<string, unknown> {
